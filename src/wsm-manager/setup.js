@@ -94,6 +94,7 @@ const VIEWS = {
     const e = S.env || {};
     const reuse = e.reuse_installer;
     const lowSpace = !!(e.free_bytes && e.free_bytes < (e.disk_needed_bytes || 40e9));
+    const whpxUnavailable = e.whpx_ready === false;
     pane.innerHTML = `
       <h2>Ready when you are</h2>
       <p class="lede">${reuse
@@ -109,7 +110,14 @@ const VIEWS = {
       <p class="fine">By selecting Install you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
         WSM downloads macOS directly from Apple and never redistributes it.</p>`;
-    foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace], ["Back", () => go("runtime")]);
+    if (whpxUnavailable) {
+      const warning = document.createElement("div"); warning.className = "err";
+      warning.textContent = "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
+      pane.appendChild(warning);
+    }
+    foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace || whpxUnavailable],
+         ...(whpxUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
+         ["Back", () => go("runtime")]);
   },
 
   install() {

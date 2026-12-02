@@ -836,6 +836,7 @@ int main() {
             auto p = provisioner.plan();
             std::ostringstream o;
             o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
+              << ",\"whpx_ready\":" << (p.whpx_ready ? "true" : "false")
               << ",\"macos_name\":\"" << json_escape_str(p.macos_name) << "\""
               << ",\"download_bytes\":" << p.download_bytes
               << ",\"disk_needed_bytes\":" << p.disk_needed_bytes

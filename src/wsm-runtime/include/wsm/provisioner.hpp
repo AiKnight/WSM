@@ -33,6 +33,7 @@ struct ProvSnapshot {
 
 struct ProvPlan {
     bool reuse_installer = false;
+    bool whpx_ready = false;
     std::string installer_path, macos_name = "macOS Tahoe";
     uint64_t download_bytes = 0, disk_needed_bytes = 0, free_bytes = 0;
     std::string drive;

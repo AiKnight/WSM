@@ -1,4 +1,5 @@
 #include "wsm/provisioner.hpp"
+#include "wsm/host_probe.hpp"
 #include "wsm/qmp_unix.hpp"
 
 #include <windows.h>
@@ -105,6 +106,8 @@ std::string Provisioner::to_json() const {
 
 ProvPlan Provisioner::plan() const {
     ProvPlan p;
+    const auto whpx = wsm::core::probe_whpx(true);
+    p.whpx_ready = whpx.hypervisor_present && whpx.partition_create_verified;
     std::error_code ec;
     fs::path inst = fs::path(root_) / "runtime" / "reims-ctl" / "installers";
     for (auto& e : fs::directory_iterator(inst, ec)) {
@@ -728,6 +731,12 @@ bool Provisioner::begin(bool license_accepted, std::string& err) {
 void Provisioner::run() {
     set(ProvState::Preparing, 1, "Checking this PC");
     if (!fs::exists(reims_ctl_)) { fail("WSM's runtime components are missing. Reinstall WSM."); return; }
+    const auto whpx = wsm::core::probe_whpx(true);
+    if (!whpx.hypervisor_present || !whpx.partition_create_verified) {
+        log("WHPX preflight failed: " + whpx.error_detail);
+        fail("Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If the problem remains, check that hardware virtualization is enabled in BIOS/UEFI and the Windows hypervisor can start.");
+        return;
+    }
     if (!step_create_runtime()) return;
     if (!step_boot_recovery()) return;
     if (!step_install()) return;
