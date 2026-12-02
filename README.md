@@ -9,7 +9,7 @@ After setup, add an app through the WSM library or open a supported Mac installe
 
 > **Preview:** WSM is under development. App compatibility and functionality vary, and some integrations are still being improved.
 
-[Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
+[Download](https://github.com/mxhm11cr/WSM/releases/download/v0.2.0-preview/WSM-Setup-0.2.0.exe) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 
 ## See it running
 
@@ -47,7 +47,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 
 ### Installation
 
-1. Download `WSM-Setup-0.2.0.exe` from the release when it becomes available.
+1. Download [WSM-Setup-0.2.0.exe](https://github.com/mxhm11cr/WSM/releases/download/v0.2.0-preview/WSM-Setup-0.2.0.exe).
 2. Run the installer and choose where to install WSM.
 3. Open WSM and follow the setup wizard to prepare the macOS runtime.
 4. Add a supported app or choose a built-in app from the library, then launch it from WSM or its shortcut.
