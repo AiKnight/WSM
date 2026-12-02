@@ -1,15 +1,15 @@
 <p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="WSM icon"></p>
 <h1 align="center">WSM</h1>
 <p align="center"><strong>Windows Subsystem for macOS</strong><br>Like WSL — but for macOS apps.</p>
-<p align="center"><img src="assets/branding/release-badge.svg" alt="0.2.0 preview"> <img src="assets/branding/platform-badge.svg" alt="Windows x64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
+<p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.2.0"> <img src="assets/branding/platform-badge.svg" alt="Windows x64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
 
 WSM brings macOS applications to your Windows desktop. Inspired by the convenience of WSL, it manages a virtualized macOS runtime in the background and presents supported apps in their own windows alongside your Windows applications.
 
 After setup, add an app through the WSM library or open a supported Mac installer from File Explorer. WSM integrates app windows with the Windows taskbar, offers Start menu and desktop shortcuts, and provides shared clipboard and Windows drive access. The runtime can pause when idle and resume when needed.
 
-> **Preview:** WSM is under development. App compatibility and functionality vary, and some integrations are still being improved.
+> **Compatibility:** Application support and functionality vary; some integrations are still being improved.
 
-[Download](https://github.com/mxhm11cr/WSM/releases/download/v0.2.0-preview/WSM-Setup-0.2.0.exe) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
+[Download](https://github.com/mxhm11cr/WSM/releases/download/v0.2.0/WSM-Setup-0.2.0.exe) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 
 ## See it running
 
@@ -47,7 +47,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 
 ### Installation
 
-1. Download [WSM-Setup-0.2.0.exe](https://github.com/mxhm11cr/WSM/releases/download/v0.2.0-preview/WSM-Setup-0.2.0.exe).
+1. Download [WSM-Setup-0.2.0.exe](https://github.com/mxhm11cr/WSM/releases/download/v0.2.0/WSM-Setup-0.2.0.exe).
 2. Run the installer and choose where to install WSM.
 3. Open WSM and follow the setup wizard to prepare the macOS runtime.
 4. Add a supported app or choose a built-in app from the library, then launch it from WSM or its shortcut.
@@ -109,7 +109,7 @@ WSM uses a virtualized macOS runtime behind the scenes. Its goal is to integrate
 
 ### Will every Mac app work?
 
-Compatibility varies with the app, its architecture, and its requirements. WSM is a preview, and some applications or integrations may not work yet.
+Compatibility varies with the app, its architecture, and its requirements. Some applications or integrations may not work yet.
 
 ### Can I access Windows files?
 
