@@ -232,11 +232,15 @@ bool Provisioner::guest_shell(const std::string& cmd) {
     // Paint neutral first so a stale green from a previous command can't be misread.
     std::string line = std::string(kColourFns) + " printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H'; ( " + cmd + " ) && G || R";
     log("guest$ " + cmd);
+    // Clear any partial line or unclosed-quote continuation prompt (>) from an interrupted
+    // command or retry before typing into Terminal.
+    q.send_key_combo({"ctrl", "c"}, 40);
+    Sleep(200);
     // Keystrokes reach the guest after type_ascii_text returns, so the previous command's green
     // could still be on screen when the next verdict is read, and pass a command that hadn't
     // even run yet. Clear to neutral first and wait until the screen really shows no verdict.
     // (The leading empty line also absorbs a keystroke lost while Terminal's window comes up.)
-    q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n");
+    if (!q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n")) return false;
     for (int i = 0; i < 60; ++i) {
         std::vector<uint8_t> px; int w = 0, h = 0;
         if (screen_dump(px, w, h) && read_verdict(px, w, h) == Verdict::None) break;
@@ -287,9 +291,7 @@ bool Provisioner::open_recovery_terminal() {
     for (int attempt = 0; attempt < 4; ++attempt) {
         q.send_key_qcode("esc");
         Sleep(800);
-        std::string r;
-        q.execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"shift\"},"
-                  "{\"type\":\"qcode\",\"data\":\"meta_l\"},{\"type\":\"qcode\",\"data\":\"t\"}]}}", r, 2000);
+        q.send_key_combo({"shift", "meta_l", "t"}, 100);
         Sleep(6000);
         if (!terminal_visible()) {
             q.send_mouse_click(static_cast<int>(122.0 / 872 * 32767), static_cast<int>(7.0 / 492 * 32767));
@@ -354,7 +356,7 @@ bool Provisioner::step_install() {
     // read-only Recovery root, which is what made the old script fail with //Install.XXXX).
     const std::string pick_target =
         "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
-        "diskutil info \"$c\" 2>/dev/null | grep -q 'Read-Only Volume: *No' && V=$c; done; [ -n \"$V\" ]";
+        "diskutil info \"$c\" 2>/dev/null | grep -qE '(Volume Read-Only|Read-Only Volume): *No' && V=$c; done; [ -n \"$V\" ]";
     guest_shell(pick_target);
     if (wait_verdict(this, dump, 60, nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
 
@@ -568,9 +570,7 @@ bool Provisioner::boot_into_recovery() {
                 uint64_t before = sig, after = 0;
                 q.send_key_qcode("esc");
                 Sleep(800);
-                std::string r;
-                q.execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"shift\"},"
-                          "{\"type\":\"qcode\",\"data\":\"meta_l\"},{\"type\":\"qcode\",\"data\":\"t\"}]}}", r, 2000);
+                q.send_key_combo({"shift", "meta_l", "t"}, 100);
                 Sleep(6000);
                 signature(after);
                 bool term = terminal_visible();

@@ -15,6 +15,165 @@
 
 namespace wsm::core {
 
+namespace {
+
+class QmpUnixConn {
+public:
+    QmpUnixConn() = default;
+    ~QmpUnixConn() { close(); }
+    QmpUnixConn(const QmpUnixConn&) = delete;
+    QmpUnixConn& operator=(const QmpUnixConn&) = delete;
+
+    bool open(const std::string& socket_path, uint32_t timeout_ms) {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsa_started_ = true;
+
+        sock_ = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (sock_ == INVALID_SOCKET) {
+            close();
+            return false;
+        }
+
+        DWORD to = timeout_ms;
+        setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+        setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+
+        SOCKADDR_UN addr{};
+        addr.sun_family = AF_UNIX;
+        if (socket_path.size() >= sizeof(addr.sun_path)) {
+            close();
+            return false;
+        }
+        std::memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
+
+        if (connect(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            close();
+            return false;
+        }
+
+        std::string line;
+        if (!read_line(line)) { // QMP greeting
+            close();
+            return false;
+        }
+
+        std::string resp;
+        if (!command("{\"execute\":\"qmp_capabilities\"}", resp)) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    bool command(const std::string& json_cmd, std::string& response) {
+        if (sock_ == INVALID_SOCKET) return false;
+        std::string payload = json_cmd + "\n";
+        if (send(sock_, payload.c_str(), static_cast<int>(payload.size()), 0) <= 0) return false;
+
+        std::string line;
+        for (int i = 0; i < 16; ++i) {
+            if (!read_line(line)) return false;
+            if (line.find("\"return\"") != std::string::npos || line.find("\"error\"") != std::string::npos) {
+                response = line;
+                return line.find("\"return\"") != std::string::npos;
+            }
+        }
+        return false;
+    }
+
+    void close() {
+        if (sock_ != INVALID_SOCKET) {
+            closesocket(sock_);
+            sock_ = INVALID_SOCKET;
+        }
+        if (wsa_started_) {
+            WSACleanup();
+            wsa_started_ = false;
+        }
+    }
+
+private:
+    bool read_line(std::string& line) {
+        line.clear();
+        char ch = 0;
+        while (recv(sock_, &ch, 1, 0) == 1) {
+            if (ch == '\n') return true;
+            if (ch != '\r') line.push_back(ch);
+            if (line.size() > 65536) break;
+        }
+        return !line.empty();
+    }
+
+    SOCKET sock_ = INVALID_SOCKET;
+    bool wsa_started_ = false;
+};
+
+} // namespace
+
+bool ascii_to_qmp_key(char c, QmpKeySpec& out) {
+    static constexpr const char* kLetters[26] = {
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+        "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"
+    };
+    static constexpr const char* kDigits[10] = {
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+    };
+    if (c >= 'a' && c <= 'z') { out = {false, kLetters[c - 'a']}; return true; }
+    if (c >= 'A' && c <= 'Z') { out = {true,  kLetters[c - 'A']}; return true; }
+    if (c >= '0' && c <= '9') { out = {false, kDigits[c - '0']};  return true; }
+    switch (c) {
+        case ' ':  out = {false, "spc"}; return true;
+        case '-':  out = {false, "minus"}; return true;
+        case '_':  out = {true,  "minus"}; return true;
+        case '=':  out = {false, "equal"}; return true;
+        case '+':  out = {true,  "equal"}; return true;
+        case '/':  out = {false, "slash"}; return true;
+        case '?':  out = {true,  "slash"}; return true;
+        case '\\': out = {false, "backslash"}; return true;
+        case '|':  out = {true,  "backslash"}; return true;
+        case '.':  out = {false, "dot"}; return true;
+        case '>':  out = {true,  "dot"}; return true;
+        case ',':  out = {false, "comma"}; return true;
+        case '<':  out = {true,  "comma"}; return true;
+        case ';':  out = {false, "semicolon"}; return true;
+        case ':':  out = {true,  "semicolon"}; return true;
+        case '\'': out = {false, "apostrophe"}; return true;
+        case '"':  out = {true,  "apostrophe"}; return true;
+        case '\n': out = {false, "ret"}; return true;
+        case '\t': out = {false, "tab"}; return true;
+        case '!':  out = {true,  "1"}; return true;
+        case '@':  out = {true,  "2"}; return true;
+        case '#':  out = {true,  "3"}; return true;
+        case '$':  out = {true,  "4"}; return true;
+        case '%':  out = {true,  "5"}; return true;
+        case '^':  out = {true,  "6"}; return true;
+        case '&':  out = {true,  "7"}; return true;
+        case '*':  out = {true,  "8"}; return true;
+        case '(':  out = {true,  "9"}; return true;
+        case ')':  out = {true,  "0"}; return true;
+        case '[':  out = {false, "bracket_left"}; return true;
+        case '{':  out = {true,  "bracket_left"}; return true;
+        case ']':  out = {false, "bracket_right"}; return true;
+        case '}':  out = {true,  "bracket_right"}; return true;
+        case '`':  out = {false, "grave_accent"}; return true;
+        case '~':  out = {true,  "grave_accent"}; return true;
+        default:   return false;
+    }
+}
+
+std::string build_input_key_event_cmd(const std::vector<std::pair<std::string, bool>>& events) {
+    std::string cmd = "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[";
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (i > 0) cmd += ',';
+        cmd += "{\"type\":\"key\",\"data\":{\"down\":";
+        cmd += (events[i].second ? "true" : "false");
+        cmd += ",\"key\":{\"type\":\"qcode\",\"data\":\"" + events[i].first + "\"}}}";
+    }
+    cmd += "]}}";
+    return cmd;
+}
+
 QmpUnixClient::QmpUnixClient(std::string socket_path) : socket_path_(std::move(socket_path)) {
     if (socket_path_.empty()) {
         // WSM_QMP_SOCKET (dev aid): drive another VM, e.g. a test copy, with the same tools.
@@ -26,72 +185,9 @@ QmpUnixClient::QmpUnixClient(std::string socket_path) : socket_path_(std::move(s
 }
 
 bool QmpUnixClient::execute(const std::string& json_cmd, std::string& response, uint32_t timeout_ms) const {
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
-
-    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) {
-        WSACleanup();
-        return false;
-    }
-
-    DWORD to = timeout_ms;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-
-    SOCKADDR_UN addr{};
-    addr.sun_family = AF_UNIX;
-    if (socket_path_.size() >= sizeof(addr.sun_path)) {
-        closesocket(s);
-        WSACleanup();
-        return false;
-    }
-    std::memcpy(addr.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
-
-    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        closesocket(s);
-        WSACleanup();
-        return false;
-    }
-
-    auto read_line = [&](std::string& line) -> bool {
-        line.clear();
-        char ch = 0;
-        while (recv(s, &ch, 1, 0) == 1) {
-            if (ch == '\n') return true;
-            if (ch != '\r') line.push_back(ch);
-            if (line.size() > 65536) break;
-        }
-        return !line.empty();
-    };
-
-    std::string line;
-    if (!read_line(line)) { // QMP greeting
-        closesocket(s);
-        WSACleanup();
-        return false;
-    }
-
-    const char* caps = "{\"execute\":\"qmp_capabilities\"}\n";
-    send(s, caps, static_cast<int>(std::strlen(caps)), 0);
-    read_line(line);
-
-    std::string payload = json_cmd + "\n";
-    send(s, payload.c_str(), static_cast<int>(payload.size()), 0);
-
-    bool ok = false;
-    for (int i = 0; i < 8; ++i) {
-        if (!read_line(line)) break;
-        if (line.find("\"return\"") != std::string::npos || line.find("\"error\"") != std::string::npos) {
-            response = line;
-            ok = (line.find("\"return\"") != std::string::npos);
-            break;
-        }
-    }
-
-    closesocket(s);
-    WSACleanup();
-    return ok;
+    QmpUnixConn conn;
+    if (!conn.open(socket_path_, timeout_ms)) return false;
+    return conn.command(json_cmd, response);
 }
 
 bool QmpUnixClient::capture_screendump_ppm(const std::string& out_ppm_path, std::string& err) const {
@@ -126,60 +222,74 @@ bool QmpUnixClient::send_mouse_click(int32_t abs_x_32k, int32_t abs_y_32k, const
 }
 
 bool QmpUnixClient::send_key_qcode(const std::string& qcode) const {
-    std::string resp;
-    std::string cmd = "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"" + qcode + "\"}],\"hold-time\":30}}";
-    return execute(cmd, resp, 1500);
+    return send_key_combo({qcode}, 30);
 }
 
-bool QmpUnixClient::type_ascii_text(const std::string& text) const {
-    auto send_combo = [&](bool shift, const std::string& qcode) {
-        std::string resp;
-        std::string cmd = "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[";
-        if (shift) cmd += "{\"type\":\"qcode\",\"data\":\"shift\"},";
-        cmd += "{\"type\":\"qcode\",\"data\":\"" + qcode + "\"}],\"hold-time\":25}}";
-        execute(cmd, resp, 1500);
-        Sleep(35);
+bool QmpUnixClient::send_key_combo(const std::vector<std::string>& qcodes, uint32_t hold_ms) const {
+    if (qcodes.empty()) return true;
+    QmpUnixConn conn;
+    if (!conn.open(socket_path_, 2000)) return false;
+
+    std::vector<std::pair<std::string, bool>> down_ev, up_ev;
+    down_ev.reserve(qcodes.size());
+    up_ev.reserve(qcodes.size());
+    for (const auto& q : qcodes) down_ev.emplace_back(q, true);
+    for (auto it = qcodes.rbegin(); it != qcodes.rend(); ++it) up_ev.emplace_back(*it, false);
+
+    std::string resp;
+    if (!conn.command(build_input_key_event_cmd(down_ev), resp)) return false;
+    if (hold_ms > 0) Sleep(hold_ms);
+    return conn.command(build_input_key_event_cmd(up_ev), resp);
+}
+
+bool QmpUnixClient::type_ascii_text(const std::string& text, uint32_t hold_ms, uint32_t gap_ms) const {
+    if (text.empty()) return true;
+    QmpUnixConn conn;
+    if (!conn.open(socket_path_, 2000)) return false;
+
+    std::string resp;
+    auto send_single = [&](const std::string& qcode, bool down) -> bool {
+        return conn.command(build_input_key_event_cmd({{qcode, down}}), resp);
     };
 
+    // Release any modifier left stuck by an earlier shortcut or failed typing attempt.
+    if (!conn.command(build_input_key_event_cmd({
+            {"shift", false}, {"shift_r", false},
+            {"ctrl", false}, {"ctrl_r", false},
+            {"meta_l", false}, {"meta_r", false}}), resp)) {
+        return false;
+    }
+    if (hold_ms > 0) Sleep(15);
+
+    // Use explicit input-send-event down/up over one connection (rather than send-key's
+    // async hold-time timer) and pace below usb-kbd's 10 ms HID poll interval so its
+    // 16-entry queue never overflows and drops key-up / shift-up events under WHPX jitter.
+    bool shift_held = false;
     for (char c : text) {
-        if (c >= 'a' && c <= 'z') { send_combo(false, std::string(1, c)); }
-        else if (c >= 'A' && c <= 'Z') { send_combo(true, std::string(1, static_cast<char>(c - 'A' + 'a'))); }
-        else if (c >= '0' && c <= '9') { send_combo(false, std::string(1, c)); }
-        else if (c == ' ')  send_combo(false, "spc");
-        else if (c == '-')  send_combo(false, "minus");
-        else if (c == '_')  send_combo(true,  "minus");
-        else if (c == '=')  send_combo(false, "equal");
-        else if (c == '+')  send_combo(true,  "equal");
-        else if (c == '/')  send_combo(false, "slash");
-        else if (c == '\\') send_combo(false, "backslash");
-        else if (c == '.')  send_combo(false, "dot");
-        else if (c == ',')  send_combo(false, "comma");
-        else if (c == ':')  send_combo(true,  "semicolon");
-        else if (c == ';')  send_combo(false, "semicolon");
-        else if (c == '&')  send_combo(true,  "7");
-        else if (c == '*')  send_combo(true,  "8");
-        else if (c == '"')  send_combo(true,  "apostrophe");
-        else if (c == '\'') send_combo(false, "apostrophe");
-        else if (c == '\n') send_combo(false, "ret");
-        else if (c == '\t') send_combo(false, "tab");
-        else if (c == '|')  send_combo(true,  "backslash");
-        else if (c == '!')  send_combo(true,  "1");
-        else if (c == '@')  send_combo(true,  "2");
-        else if (c == '#')  send_combo(true,  "3");
-        else if (c == '$')  send_combo(true,  "4");
-        else if (c == '%')  send_combo(true,  "5");
-        else if (c == '^')  send_combo(true,  "6");
-        else if (c == '(')  send_combo(true,  "9");
-        else if (c == ')')  send_combo(true,  "0");
-        else if (c == '<')  send_combo(true,  "comma");
-        else if (c == '>')  send_combo(true,  "dot");
-        else if (c == '?')  send_combo(true,  "slash");
-        else if (c == '[')  send_combo(false, "bracket_left");
-        else if (c == ']')  send_combo(false, "bracket_right");
-        else if (c == '{')  send_combo(true,  "bracket_left");
-        else if (c == '}')  send_combo(true,  "bracket_right");
-        else if (c == '`')  send_combo(false, "grave_accent");
-        else if (c == '~')  send_combo(true,  "grave_accent");
+        QmpKeySpec spec{};
+        if (!ascii_to_qmp_key(c, spec)) continue;
+        if (spec.shift != shift_held) {
+            if (!send_single("shift", spec.shift)) {
+                if (shift_held) send_single("shift", false);
+                return false;
+            }
+            shift_held = spec.shift;
+            if (hold_ms > 0) Sleep(hold_ms);
+        }
+        if (!send_single(spec.qcode, true)) {
+            if (shift_held) send_single("shift", false);
+            return false;
+        }
+        if (hold_ms > 0) Sleep(hold_ms);
+        if (!send_single(spec.qcode, false)) {
+            if (shift_held) send_single("shift", false);
+            return false;
+        }
+        if (gap_ms > 0) Sleep(gap_ms);
+    }
+    if (shift_held) {
+        if (!send_single("shift", false)) return false;
+        if (gap_ms > 0) Sleep(gap_ms);
     }
     return true;
 }

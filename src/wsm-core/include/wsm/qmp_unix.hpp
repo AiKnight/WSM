@@ -1,9 +1,21 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wsm::core {
+
+struct QmpKeySpec {
+    bool shift = false;
+    const char* qcode = nullptr;
+};
+
+// Maps a printable ASCII byte (plus '\n', '\t') to a QEMU QKeyCode and Shift requirement.
+bool ascii_to_qmp_key(char c, QmpKeySpec& out);
+
+// Builds an input-send-event QMP command from (qcode, down) pairs.
+std::string build_input_key_event_cmd(const std::vector<std::pair<std::string, bool>>& events);
 
 // Native Windows Winsock AF_UNIX QMP client for reims-ctl / QEMU unix: sockets.
 // Enables headless screendump capture, input-send-event injection, and VM control
@@ -17,7 +29,8 @@ public:
     bool capture_screendump_ppm(const std::string& out_ppm_path, std::string& err) const;
     bool send_mouse_click(int32_t abs_x_32k, int32_t abs_y_32k, const std::string& button = "left") const;
     bool send_key_qcode(const std::string& qcode) const;
-    bool type_ascii_text(const std::string& text) const;
+    bool send_key_combo(const std::vector<std::string>& qcodes, uint32_t hold_ms = 30) const;
+    bool type_ascii_text(const std::string& text, uint32_t hold_ms = 20, uint32_t gap_ms = 45) const;
 
 private:
     std::string socket_path_;
