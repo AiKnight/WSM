@@ -17,13 +17,13 @@ After setup, add an app through the WSM library or open a supported Mac installe
 
 ### Safari on Windows
 
-[![Animated preview of Safari on the Windows desktop](assets/videos/safari-preview.gif)](assets/videos/safari.mp4)
+https://github.com/user-attachments/assets/048030a0-793f-4229-a932-a169fa3ba34b
 
 [Watch the full Safari video](assets/videos/safari.mp4)
 
 ### WSM App Library
 
-[![Animated preview of the WSM app library](assets/videos/library-preview.gif)](assets/videos/library.mp4)
+https://github.com/user-attachments/assets/cc748c57-e3e9-46e4-9fb4-696dd5b9f624
 
 [Watch the full library video](assets/videos/library.mp4)
 
