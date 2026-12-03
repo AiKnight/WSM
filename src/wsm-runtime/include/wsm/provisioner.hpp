@@ -60,7 +60,7 @@ private:
     void set(ProvState s, double pct, const std::string& title, const std::string& detail = {});
     void fail(const std::string& why);
     bool step_create_runtime();
-    bool step_boot_recovery();
+    bool step_boot_recovery(bool* setup_detected = nullptr);
     bool step_install();
     bool step_wait_first_boot();
     bool step_first_boot_setup();   // user, SSH, auto-login, sudo: from the disk's own Recovery
@@ -75,7 +75,9 @@ private:
         ~SetupLock();
         std::string path_;
     };
-    bool ssh_ok(uint32_t timeout_ms) const;
+    bool ssh_ok(uint32_t timeout_ms, bool require_desktop = true) const;
+    bool request_guest_restart() const;
+    bool wait_for_first_sign_in();
     bool click_blue_button();       // Apple's first-run "Get Started"/"Continue", if on screen
 
     // helpers
@@ -85,7 +87,7 @@ private:
     double screen_fraction_nonblack() const;
     bool open_recovery_terminal();
     bool terminal_visible() const;                // Terminal's window is on the guest screen
-    bool guest_shell(const std::string& cmd);     // types into Recovery Terminal
+    bool guest_shell(const std::string& cmd, const std::string& failure_log = {}); // types into Recovery Terminal
     bool wait_for_marker(const std::string& marker_file, int timeout_s, const std::function<void(int)>& tick);
     uint64_t disk_bytes() const;
     void log(const std::string& line) const;

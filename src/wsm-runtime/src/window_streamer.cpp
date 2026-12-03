@@ -634,7 +634,10 @@ void WindowStreamer::setup_assistant_loop() {
         if (static_cast<size_t>(f.gcount()) != pixels.size()) { matching_frames = 0; Sleep(1000); continue; }
         const auto action = recognize_setup_assistant(pixels.data(), w, h);
         // The initial country screen is a detection marker, never an actionable button.
-        if (action.step == SetupAssistantStep::Unknown || action.step == SetupAssistantStep::Country) {
+        // Apple Account is safe to handle: its template click is specifically "Other Sign-In
+        // Options". The following AccountMenu template clicks only "Set Up Later". No
+        // credential field or Continue button is ever guessed or submitted.
+        if (!setup_action_clickable(action.step)) {
             previous = action.step; matching_frames = 0;
             Sleep(1000); continue;
         }
@@ -892,7 +895,10 @@ void WindowStreamer::vnc_loop() {
     WSAStartup(MAKEWORD(2, 2), &wsa);
     while (running_.load()) {
         if (!watching_.load()) { vnc_live_.store(false); Sleep(500); continue; }
-        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        // The streamer also launches SSH children with handle inheritance enabled. Keep the
+        // VNC connection private to wsmd so a child cannot retain it after this loop closes it.
+        SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                              WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
         sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(kVncPort);
         inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
         if (s == INVALID_SOCKET || connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
@@ -1342,11 +1348,11 @@ int WindowStreamer::hit_caption(uint64_t window_id, int x, int y) {
     GuestWin g;
     if (!lookup(window_id, g) || g.layer != 0) return 0;
     // macOS's yellow button minimizes the Windows window (in the runtime it would hide the
-    // window in the Dock, which nobody can see); green does nothing (fullscreen there would
-    // cover the hidden desktop). Red goes to the app, which closes the window properly.
+    // window in the Dock, which nobody can see); green toggles host fullscreen without
+    // creating a hidden macOS Space. Red goes to the app and closes its window properly.
     auto close_to = [&](int cx, int cy) { return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= 81; };
     if (close_to(g.min_x, g.min_y)) return 8;    // HTMINBUTTON
-    if (close_to(g.zoom_x, g.zoom_y)) return 9;  // HTMAXBUTTON (ignored by the compositor)
+    if (close_to(g.zoom_x, g.zoom_y)) return 9;  // HTMAXBUTTON: host fullscreen
     if (y < 0 || y >= 52 || x < 80) return 0;   // title band; traffic lights excluded
     std::lock_guard<std::mutex> lk(frame_mu_);
     auto it = frames_by_win_.find(g.wid);

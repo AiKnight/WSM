@@ -16,6 +16,8 @@
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
 #include "wsm/usb_passthrough.hpp"
+#include "wsm/runtime_storage.hpp"
+#include <shobjidl.h>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -125,6 +127,34 @@ std::string extract_http_body(const std::string& req) {
     return req.substr(pos + 4);
 }
 
+std::string pick_storage_folder() {
+    std::string result;
+    std::thread dialog([&] {
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        IFileOpenDialog* picker = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
+            picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+            picker->SetTitle(L"Choose a drive or folder for the macOS runtime");
+            if (SUCCEEDED(picker->Show(FindWindowW(L"WsmNativeManagerWindow", nullptr)))) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(picker->GetResult(&item))) {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                        const int count = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
+                        std::vector<char> utf8(count);
+                        WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8.data(), count, nullptr, nullptr);
+                        result = utf8.data(); CoTaskMemFree(path);
+                    }
+                    item->Release();
+                }
+            }
+            picker->Release();
+        }
+        if (SUCCEEDED(initialized)) CoUninitialize();
+    });
+    dialog.join(); return result;
+}
+
 std::atomic<bool> g_running{true};
 
 BOOL WINAPI console_ctrl_handler(DWORD) {
@@ -188,8 +218,10 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     };
     std::ostringstream r;
     r << "WSM diagnostic report\n\n";
+    r << "Daemon build: 0.2.3 / recovery-transfer-v3-builtin / centered-setup-matcher (" << __DATE__ << " " << __TIME__ << ")\n";
     MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
     r << "Host RAM: " << (ms.ullTotalPhys >> 20) << " MiB total, " << (ms.ullAvailPhys >> 20) << " MiB free\n";
+    r << "Host commit: " << (ms.ullAvailPageFile >> 20) << " MiB available, " << (ms.ullTotalPageFile >> 20) << " MiB limit\n";
     fs::path vmdir = fs::path(root) / "runtime" / "reims-ctl" / "vms" / "wsm-default";
     r << "\n== vm.toml ==\n" << tail(vmdir / "vm.toml", 8192);
     r << "\n== runtime log (tail) ==\n" << tail(vmdir / "logs" / "qemu.log", 64 * 1024);
@@ -210,7 +242,18 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     wchar_t temp[MAX_PATH]{};
     DWORD temp_len = GetTempPathW(MAX_PATH, temp);
     if (temp_len > 0 && temp_len < MAX_PATH) locations.emplace_back(temp);
-    return wsm::runtime::write_diagnostic_report(locations, std::string("WSM-diagnostics-") + stamp + ".txt", redact(r.str()), out_path);
+    const bool saved = wsm::runtime::write_diagnostic_report(locations, std::string("WSM-diagnostics-") + stamp + ".txt", redact(r.str()), out_path);
+    if (saved) {
+        for (const char* screen : {"installer-error-screen", "last-installer-screen", "last-account-screen", "last-signin-screen"}) {
+            std::vector<uint8_t> bmp;
+            if (!wsm::core::ppm_file_to_bmp_bytes((logs / (std::string(screen) + ".ppm")).string(), bmp)) continue;
+            fs::path image(out_path); image.replace_extension(std::string(".") + screen + ".bmp");
+            std::ofstream output(image, std::ios::binary);
+            output.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+            if (output) std::ofstream(out_path, std::ios::app) << "\nSaved setup failure image: " << image.filename().string() << "\n";
+        }
+    }
+    return saved;
 }
 
 // The macOS runtime must stay invisible: any top-level window owned by a QEMU process is hidden.
@@ -927,6 +970,7 @@ int main() {
             }
         } else if (method == "GET" && path == "/api/setup/plan") {
             auto p = provisioner.plan();
+            const auto storage_utf8 = wsm::runtime::runtime_storage_path(wsm_root).u8string();
             std::ostringstream o;
             o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
               << ",\"whpx_ready\":" << (p.whpx_ready ? "true" : "false")
@@ -935,8 +979,22 @@ int main() {
               << ",\"disk_needed_bytes\":" << p.disk_needed_bytes
               << ",\"free_bytes\":" << p.free_bytes
               << ",\"drive\":\"" << json_escape_str(p.drive) << "\""
+              << ",\"storage_path\":\"" << json_escape_str(std::string(reinterpret_cast<const char*>(storage_utf8.data()), storage_utf8.size())) << "\""
               << ",\"minutes\":" << p.minutes << "}";
             resp = http_response(200, "OK", o.str());
+        } else if (method == "POST" && path == "/api/setup/storage") {
+            std::string error;
+            if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running")) {
+                error = "Stop setup before changing its storage location.";
+            } else {
+                const auto selected = pick_storage_folder();
+                if (selected.empty()) {
+                    resp = http_response(200, "OK", "{\"ok\":false,\"cancelled\":true}");
+                } else if (wsm::runtime::select_runtime_storage(wsm_root, std::filesystem::u8path(selected) / "WSM-Runtime", error)) {
+                    resp = http_response(200, "OK", "{\"ok\":true}");
+                }
+            }
+            if (!error.empty()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(error) + "\"}");
         } else if (method == "GET" && path == "/api/setup/progress") {
             resp = http_response(200, "OK", provisioner.to_json());
         } else if (method == "POST" && path == "/api/setup/begin") {
@@ -1037,10 +1095,10 @@ int main() {
             if (rt.state == wsm::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
                  << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
-                 << "\",\"pid\":" << st.pid
+                 << "\",\"pid\":" << rt.pid
                  << ",\"exit_code\":" << st.last_exit_code
                  << ",\"uptime_ms\":" << st.uptime_ms
-                 << ",\"qmp_reachable\":" << (st.qmp_reachable ? "true" : "false")
+                 << ",\"qmp_reachable\":" << (rt.qmp_reachable ? "true" : "false")
                  << ",\"guest_connected\":" << (streamer.watching() ? "true" : "false")
                  << ",\"open_windows\":" << streamer.window_count()
                  << ",\"last_error\":\"" << json_escape_str(st.last_error) << "\""

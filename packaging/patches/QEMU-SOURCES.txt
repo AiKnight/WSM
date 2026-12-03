@@ -1,0 +1,11 @@
+QEMU baseline: steelbrain/qemu-reims-vgpu, 4571bc5fecb039e8cfd6837e077810fbe074e11b
+Compatibility patches reproduced from Nwflower/Reims-Go tag runtime-3731afd-p3:
+https://github.com/Nwflower/Reims-Go/tree/runtime-3731afd-p3/patches
+
+Applied in this order:
+qemu-whpx-win10-compat.patch
+qemu-whpx-win10-startup-ipis.patch
+qemu-whpx-nested-virt-nonfatal.patch
+
+The patches retain QEMU's GPL licensing. The baseline sources and patches are
+required to reproduce this QEMU binary; they do not change the macOS disk.

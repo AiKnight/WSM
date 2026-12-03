@@ -24,6 +24,7 @@ struct RtStatus {
     RtState state = RtState::Off;
     uint32_t pid = 0;
     uint64_t working_set_mb = 0;
+    bool qmp_reachable = false;
 };
 
 class RuntimeHost {

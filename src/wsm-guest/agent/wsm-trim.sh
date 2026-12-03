@@ -10,6 +10,15 @@
 VERSION=8
 STAMP=/Library/WSM/trim-version
 U=$(id -u)
+# Keep the Dock out of captured application pixels, including runtimes already trimmed.
+if [[ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ||
+      "$(defaults read com.apple.dock autohide-delay 2>/dev/null)" != 86400 ]]; then
+    defaults write com.apple.dock autohide -bool true
+    defaults write com.apple.dock autohide-delay -float 86400
+    defaults write com.apple.dock autohide-time-modifier -float 0
+    defaults write com.apple.dock no-bouncing -bool true
+    killall Dock 2>/dev/null
+fi
 # The stamp alone isn't proof: launchd writes its override database lazily, so a runtime that
 # was powered off right after trimming kept the stamp but lost the disables (seen: 10 of ~140).
 # Re-apply whenever a sentinel job is no longer disabled.
@@ -96,6 +105,8 @@ defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
 defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null
 defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null
 defaults write com.apple.dock autohide -bool true
+defaults write com.apple.dock autohide-delay -float 86400
+defaults write com.apple.dock autohide-time-modifier -float 0
 defaults write com.apple.dock launchanim -bool false
 defaults write com.apple.dock mineffect -string scale
 sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1

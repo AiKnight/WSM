@@ -1,5 +1,6 @@
 #include "wsm/runtime_host.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/qemu_extra_args.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -84,7 +85,8 @@ RtStatus RuntimeHost::status() const {
     s.pid = pid();
     if (!s.pid) { s.state = RtState::Off; return s; }
     std::string r;
-    if (!qmp("{\"execute\":\"query-status\"}", r, 1500)) s.state = RtState::Starting;
+    s.qmp_reachable = qmp("{\"execute\":\"query-status\"}", r, 1500);
+    if (!s.qmp_reachable) s.state = RtState::Starting;
     else if (r.find("\"running\": true") != std::string::npos || r.find("\"running\":true") != std::string::npos) s.state = RtState::Running;
     else if (r.find("\"paused\"") != std::string::npos) s.state = RtState::Paused;
     else if (r.find("shutdown") != std::string::npos) s.state = RtState::Stopping;
@@ -154,11 +156,12 @@ void RuntimeHost::apply_profile() {
     // marker file could claim options that are gone): frames pushed by QEMU's VNC server, zero
     // writes stored as nothing (so the image can shrink), and two QMP sockets of WSM's own,
     // held open for input and frame capture (QEMU serves one client per QMP socket).
-    if (all.find("wsm-cap.sock") == std::string::npos) {
-        std::string d = vm_dir_;
-        for (auto& c : d) if (c == '\\') c = '/';
+    std::string d = vm_dir_;
+    for (auto& c : d) if (c == '\\') c = '/';
+    if (all.find("unix:" + d + "/wsm-cap.sock") == std::string::npos) {
         reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on"
-              " -qmp unix:" + d + "/wsm-in.sock,server=on,wait=off -qmp unix:" + d + "/wsm-cap.sock,server=on,wait=off\"");
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + "\"");
     }
     std::string v = profile_state();
     if (v.empty() || v == "0") {

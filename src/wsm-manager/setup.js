@@ -93,7 +93,7 @@ const VIEWS = {
     S.env = S.env || await api("/api/setup/plan");
     const e = S.env || {};
     const reuse = e.reuse_installer;
-    const lowSpace = !!(e.free_bytes && e.free_bytes < (e.disk_needed_bytes || 40e9));
+    const lowSpace = typeof e.free_bytes === "number" && e.free_bytes < (e.disk_needed_bytes || 40e9);
     const whpxUnavailable = e.whpx_ready === false;
     pane.innerHTML = `
       <h2>Ready when you are</h2>
@@ -106,10 +106,26 @@ const VIEWS = {
         <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "F:"}</dd></div>
         <div class="fact"><dt>Free space</dt><dd>${e.free_bytes ? gb(e.free_bytes) : "—"}</dd></div>
       </dl>
+      <p class="fine" id="storage-path"></p>
+      <button class="btn quiet" id="choose-storage" type="button">Choose storage location…</button>
       <p class="lede">Takes about ${e.minutes || 45} minutes. Keep using your PC meanwhile; keep it plugged in and awake.</p>
       <p class="fine">By selecting Install you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
         WSM downloads macOS directly from Apple and never redistributes it.</p>`;
+    document.getElementById("storage-path").textContent = `Runtime storage: ${e.storage_path || e.drive || "Default location"}`;
+    document.getElementById("choose-storage").onclick = async (event) => {
+      event.currentTarget.disabled = true;
+      const result = await api("/api/setup/storage", { method: "POST" });
+      if (result.ok) { S.env = null; await go("review"); }
+      else {
+        event.currentTarget.disabled = false;
+        if (result.error) {
+          let error = document.getElementById("storage-error");
+          if (!error) { error = document.createElement("p"); error.id = "storage-error"; error.className = "err"; pane.appendChild(error); }
+          error.textContent = result.error;
+        }
+      }
+    };
     if (whpxUnavailable) {
       const warning = document.createElement("div"); warning.className = "err";
       warning.textContent = "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
@@ -205,7 +221,7 @@ async function poll() {
   document.getElementById("eta").textContent = s.title || "Working";
   document.getElementById("detail").textContent = s.detail || "";
   // Recovery and first-run choices are handled automatically by the runtime.
-  const phasePct = s.state === "downloading" ? 8 : pct;
+  const phasePct = s.state === "downloading" ? 8 : s.state === "installing" ? 58 : s.state === "first_boot" ? 93 : s.state === "finishing" ? 97 : pct;
   document.querySelectorAll("#phases li").forEach((li, i, all) => {
     const at = +li.dataset.at, next = i + 1 < all.length ? +all[i + 1].dataset.at : 101;
     li.classList.toggle("done", phasePct >= next || s.state === "ready");

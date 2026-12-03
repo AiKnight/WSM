@@ -66,20 +66,32 @@ BLD=$(defaults read "$SYS/System/Library/CoreServices/SystemVersion" ProductBuil
 # DidSee key Tahoe's Setup Assistant knows (grep -ao 'DidSee[A-Za-z0-9]*' on Setup Assistant.app),
 # plus the older ones, and no reason for the per-user mini setup to launch.
 SA="$H/Library/Preferences/com.apple.SetupAssistant.plist"
-for k in DidSeeAccessibility DidSeeActivationLock DidSeeAppStore DidSeeAppearance DidSeeAppearanceSetup DidSeeApplePaySetup \
-         DidSeeAutoUpdatePrompt DidSeeCloudSetup DidSeeLockdownMode DidSeePrivacy DidSeeScreenTime DidSeeSiriSetup \
-         DidSeeSyncSetup DidSeeSyncSetup2 DidSeeTermsOfAddress DidSeeTouchIDSetup DidSeeiCloudLoginForStorageServices \
-         DidSeeTrueTone DidSeeIntelligence DidSeeAvatarSetup DidSeeWallpaper; do
+for k in DidSeeAccessibility DidSeeActivationLock DidSeeAgeRange DidSeeAnalytics DidSeeAppStore DidSeeAppearance \
+         DidSeeAppearanceSetup DidSeeApplePaySetup DidSeeAutoUpdatePrompt DidSeeCloudSetup DidSeeCrashReporter \
+         DidSeeDiagnostics DidSeeDiskEncryption DidSeeFileVault DidSeeLockdownMode DidSeePrivacy DidSeeSafety \
+         DidSeeScreenTime DidSeeSiriSetup DidSeeSyncSetup DidSeeSyncSetup2 DidSeeTermsOfAddress DidSeeTouchIDSetup \
+         DidSeeiCloudLoginForStorageServices DidSeeTrueTone DidSeeIntelligence DidSeeAvatarSetup DidSeeWallpaper; do
     defaults write "$SA" "$k" -bool true
 done
 [ -n "$VER" ] && defaults write "$SA" DidSeeNewFeaturesProductVersion -string "$VER"
 defaults write "$SA" LastSeenCloudProductVersion -string 99
+defaults write "$SA" LastSeenSyncProductVersion -string 99
 defaults write "$SA" LastSeenBuddyBuildVersion -string 99Z999
 defaults write "$SA" GestureMovieSeen none
 defaults write "$SA" MiniBuddyLaunchReason -int 0
 defaults write "$SA" MiniBuddyLaunchedPostMigration -bool true
 defaults write "$SA" MiniBuddyShouldLaunchToResumeSetup -bool false
 defaults write "$SA" SkipFirstLoginOptimization -bool true
+# Opt out of macOS Analytics so MiniBuddy does not prompt to share diagnostics on Tahoe.
+DIAG_DIR="$D/Library/Application Support/CrashReporter"
+mkdir -p "$DIAG_DIR"
+DIAG="$DIAG_DIR/DiagnosticMessagesHistory.plist"
+defaults write "$DIAG" AutoSubmit -bool false
+defaults write "$DIAG" AutoSubmitVersion -int 4
+defaults write "$DIAG" ThirdPartyDataSubmit -bool false
+defaults write "$DIAG" ThirdPartyDataSubmitVersion -int 4
+defaults write "$DIAG" SeedOptOut -bool true
+chmod 644 "$DIAG" 2>/dev/null || true
 # Apple's license ("Terms and Conditions", then "welcome / Get Started"): Setup Assistant shows it
 # while the installer's cookie exists ("Showing terms because cookie exists"); Agree deletes the
 # cookie and records the first-run tasks as done. The user accepted the license with WSM's
@@ -133,6 +145,9 @@ defaults write "$D/Library/Preferences/com.apple.TimeMachine" DoNotOfferNewDisks
 defaults write "$H/Library/Preferences/com.apple.screensaver" idleTime -int 0
 defaults write "$D/Library/Preferences/com.apple.PowerManagement" "AC Power" -dict "Display Sleep Timer" -int 0 "System Sleep Timer" -int 0 "Disk Sleep Timer" -int 0
 defaults write "$H/Library/Preferences/com.apple.dock" autohide -bool true
+defaults write "$H/Library/Preferences/com.apple.dock" autohide-delay -float 86400
+defaults write "$H/Library/Preferences/com.apple.dock" autohide-time-modifier -float 0
+defaults write "$H/Library/Preferences/com.apple.dock" no-bouncing -bool true
 defaults write "$H/Library/Preferences/com.apple.dock" launchanim -bool false
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -bool true
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool true
