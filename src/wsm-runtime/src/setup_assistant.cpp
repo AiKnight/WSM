@@ -6,6 +6,8 @@
 namespace wsm::runtime {
 namespace {
 #include "setup_assistant_templates.inc"
+static_assert(sizeof(sample_age_range) == (118 - 42) * (88 - 19) * 3,
+              "Age-range reference must contain only the matching region");
 struct Sample {
     SetupAssistantStep step;
     int x0, y0, x1, y1;

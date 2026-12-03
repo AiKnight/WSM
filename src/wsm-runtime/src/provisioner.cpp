@@ -462,8 +462,8 @@ bool Provisioner::step_wait_first_boot() {
             Sleep(2000);
             std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
             if (screen_dump(confirmation, cw, ch) &&
-                recognize_setup_assistant(confirmation.data(), cw, ch).step == SetupAssistantStep::Country) {
-                log("macOS initial country setup detected; starting WSM account setup");
+                recognize_setup_assistant(confirmation.data(), cw, ch).step == setup_screen.step) {
+                log("macOS initial setup detected; starting WSM account setup");
                 return true;
             }
         }
