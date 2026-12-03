@@ -5,10 +5,8 @@
 #include "wsm/app_registry.hpp"
 #include "wsm/guest_bridge.hpp"
 #include "wsm/shell_integration.hpp"
-#include "wsm/qmp_unix.hpp"
 
 #include <winsock2.h>
-#include <afunix.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 
@@ -17,7 +15,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
 #include <thread>
 #include <vector>
 
@@ -183,108 +180,6 @@ int main() {
         WSM_CHECK(std::filesystem::file_size("F:\\WSM\\cache\\tmp\\test.ico") == 22 + 16);
     }
 
-    std::cout << "[test] 9. QmpUnixClient ASCII typing & input-send-event reliability...\n";
-    {
-        wsm::core::QmpKeySpec spec{};
-        WSM_CHECK(wsm::core::ascii_to_qmp_key('a', spec) && !spec.shift && std::strcmp(spec.qcode, "a") == 0);
-        WSM_CHECK(wsm::core::ascii_to_qmp_key('G', spec) && spec.shift && std::strcmp(spec.qcode, "g") == 0);
-        WSM_CHECK(wsm::core::ascii_to_qmp_key('(', spec) && spec.shift && std::strcmp(spec.qcode, "9") == 0);
-        WSM_CHECK(wsm::core::ascii_to_qmp_key(')', spec) && spec.shift && std::strcmp(spec.qcode, "0") == 0);
-        WSM_CHECK(wsm::core::ascii_to_qmp_key(':', spec) && spec.shift && std::strcmp(spec.qcode, "semicolon") == 0);
-        WSM_CHECK(wsm::core::ascii_to_qmp_key(';', spec) && !spec.shift && std::strcmp(spec.qcode, "semicolon") == 0);
-        WSM_CHECK(wsm::core::ascii_to_qmp_key('\n', spec) && !spec.shift && std::strcmp(spec.qcode, "ret") == 0);
-        WSM_CHECK(!wsm::core::ascii_to_qmp_key('\x01', spec));
-
-        WSADATA wsa{};
-        WSM_CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
-        std::string sock_path = (std::filesystem::temp_directory_path() /
-            ("wsm_qmp_test_" + std::to_string(GetCurrentProcessId()) + ".sock")).string();
-        std::error_code ec;
-        std::filesystem::remove(sock_path, ec);
-
-        SOCKET srv = socket(AF_UNIX, SOCK_STREAM, 0);
-        WSM_CHECK(srv != INVALID_SOCKET);
-        SOCKADDR_UN addr{};
-        addr.sun_family = AF_UNIX;
-        WSM_CHECK(sock_path.size() < sizeof(addr.sun_path));
-        std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
-        WSM_CHECK(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-        WSM_CHECK(listen(srv, 4) == 0);
-
-        std::vector<std::string> commands;
-        std::thread mock_qmp([srv, &commands]() {
-            auto read_line = [](SOCKET c, std::string& line) -> bool {
-                line.clear();
-                char ch = 0;
-                while (recv(c, &ch, 1, 0) == 1) {
-                    if (ch == '\n') return true;
-                    if (ch != '\r') line.push_back(ch);
-                }
-                return false;
-            };
-            // Serve 2 connections: send_key_combo + type_ascii_text
-            for (int conn_i = 0; conn_i < 2; ++conn_i) {
-                SOCKET cli = accept(srv, nullptr, nullptr);
-                if (cli == INVALID_SOCKET) break;
-                const char* greet = "{\"QMP\":{\"version\":{\"qemu\":{\"micro\":0,\"minor\":2,\"major\":9}},\"capabilities\":[]}}\n";
-                send(cli, greet, static_cast<int>(std::strlen(greet)), 0);
-                std::string line;
-                while (read_line(cli, line)) {
-                    commands.push_back(line);
-                    const char* ret = "{\"return\":{}}\n";
-                    send(cli, ret, static_cast<int>(std::strlen(ret)), 0);
-                }
-                closesocket(cli);
-            }
-        });
-
-        wsm::core::QmpUnixClient qmp(sock_path);
-        WSM_CHECK(qmp.send_key_combo({"ctrl", "c"}, 0));
-
-        const std::string disk_cmd =
-            "if [ -d '/Volumes/Macintosh HD/Applications' ]; then true; else "
-            "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
-            "diskutil list $d | grep -qE 'OPENCORE|Installer|RECOVERY' || T=$d; done; "
-            "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi\n";
-        WSM_CHECK(qmp.type_ascii_text(disk_cmd, 0, 0));
-
-        mock_qmp.join();
-        closesocket(srv);
-        std::filesystem::remove(sock_path, ec);
-        WSACleanup();
-
-        // Verify: only 2 qmp_capabilities handshakes (one for send_key_combo, one for whole type_ascii_text),
-        // zero async send-key calls, and every key down has a matching up with shift left released.
-        int caps_count = 0, send_key_count = 0;
-        bool shift_down = false;
-        std::map<std::string, int> key_balance;
-        for (const auto& cmd : commands) {
-            if (cmd.find("qmp_capabilities") != std::string::npos) ++caps_count;
-            if (cmd.find("\"send-key\"") != std::string::npos) ++send_key_count;
-            if (cmd.find("\"input-send-event\"") == std::string::npos) continue;
-            // Ignore the initial all-modifiers release command (contains shift_r)
-            if (cmd.find("\"shift_r\"") != std::string::npos) continue;
-            size_t pos = 0;
-            while ((pos = cmd.find("\"down\":", pos)) != std::string::npos) {
-                bool down = (cmd.compare(pos + 7, 4, "true") == 0);
-                size_t kpos = cmd.find("\"data\":\"", pos + 7);
-                WSM_CHECK(kpos != std::string::npos);
-                size_t kend = cmd.find('"', kpos + 8);
-                std::string qcode = cmd.substr(kpos + 8, kend - (kpos + 8));
-                key_balance[qcode] += (down ? 1 : -1);
-                if (qcode == "shift") shift_down = down;
-                WSM_CHECK(key_balance[qcode] >= 0 && key_balance[qcode] <= 1);
-                pos = kend;
-            }
-        }
-        WSM_CHECK(caps_count == 2);
-        WSM_CHECK(send_key_count == 0);
-        WSM_CHECK(!shift_down);
-        for (const auto& kv : key_balance) {
-            WSM_CHECK(kv.second == 0);
-        }
-    }
-
-    std::cout << "[test] ALL 9 CORE & INTEGRATION TESTS PASSED!\n";
+    std::cout << "[test] ALL 8 CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }

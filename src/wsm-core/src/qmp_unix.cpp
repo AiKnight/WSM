@@ -237,9 +237,14 @@ bool QmpUnixClient::send_key_combo(const std::vector<std::string>& qcodes, uint3
     for (auto it = qcodes.rbegin(); it != qcodes.rend(); ++it) up_ev.emplace_back(*it, false);
 
     std::string resp;
-    if (!conn.command(build_input_key_event_cmd(down_ev), resp)) return false;
+    if (!conn.command(build_input_key_event_cmd(down_ev), resp)) {
+        conn.command(build_input_key_event_cmd(up_ev), resp);
+        return false;
+    }
     if (hold_ms > 0) Sleep(hold_ms);
-    return conn.command(build_input_key_event_cmd(up_ev), resp);
+    if (conn.command(build_input_key_event_cmd(up_ev), resp)) return true;
+    conn.command(build_input_key_event_cmd(up_ev), resp); // best effort: avoid stuck modifiers
+    return false;
 }
 
 bool QmpUnixClient::type_ascii_text(const std::string& text, uint32_t hold_ms, uint32_t gap_ms) const {
@@ -267,28 +272,33 @@ bool QmpUnixClient::type_ascii_text(const std::string& text, uint32_t hold_ms, u
     bool shift_held = false;
     for (char c : text) {
         QmpKeySpec spec{};
-        if (!ascii_to_qmp_key(c, spec)) continue;
+        if (!ascii_to_qmp_key(c, spec)) {
+            if (shift_held) send_single("shift", false);
+            return false;
+        }
         if (spec.shift != shift_held) {
             if (!send_single("shift", spec.shift)) {
-                if (shift_held) send_single("shift", false);
+                send_single("shift", false);
                 return false;
             }
             shift_held = spec.shift;
             if (hold_ms > 0) Sleep(hold_ms);
         }
         if (!send_single(spec.qcode, true)) {
+            send_single(spec.qcode, false);
             if (shift_held) send_single("shift", false);
             return false;
         }
         if (hold_ms > 0) Sleep(hold_ms);
         if (!send_single(spec.qcode, false)) {
+            send_single(spec.qcode, false);
             if (shift_held) send_single("shift", false);
             return false;
         }
         if (gap_ms > 0) Sleep(gap_ms);
     }
     if (shift_held) {
-        if (!send_single("shift", false)) return false;
+        if (!send_single("shift", false)) { send_single("shift", false); return false; }
         if (gap_ms > 0) Sleep(gap_ms);
     }
     return true;

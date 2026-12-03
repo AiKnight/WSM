@@ -11,9 +11,12 @@
 #include <WebView2.h>
 
 #include "wsm/paths.hpp"
+#include "wsm/runtime_password.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -27,6 +30,9 @@ namespace {
 
 ComPtr<ICoreWebView2Controller> g_controller;
 ComPtr<ICoreWebView2> g_webview;
+std::atomic<bool> g_password_busy{false};
+constexpr UINT kPasswordResult = WM_APP + 42;
+struct PasswordResult { bool ok; std::string error; };
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -35,6 +41,26 @@ std::wstring utf8_to_wide(const std::string& s) {
     std::wstring out(static_cast<size_t>(len), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
     return out;
+}
+
+std::wstring json_string(const std::wstring& value) {
+    std::wstring out = L"\"";
+    for (wchar_t c : value) {
+        if (c == L'\\' || c == L'\"') { out += L'\\'; out += c; }
+        else if (c == L'\n') out += L"\\n";
+        else if (c == L'\r') out += L"\\r";
+        else if (c == L'\t') out += L"\\t";
+        else if (c >= 32) out += c;
+    }
+    return out + L"\"";
+}
+
+void send_password_result(const wchar_t* action, bool ok, const std::string& value) {
+    if (!g_webview) return;
+    std::wstring json = L"{\"type\":\"runtimePassword\",\"action\":" + json_string(action) +
+        L",\"ok\":" + (ok ? L"true" : L"false") + (ok && wcscmp(action, L"get") == 0 ? L",\"password\":" : L",\"message\":") +
+        json_string(utf8_to_wide(value)) + L"}";
+    g_webview->PostWebMessageAsJson(json.c_str());
 }
 
 bool is_wsmd_listening() {
@@ -79,6 +105,12 @@ void ensure_wsmd_running() {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case kPasswordResult: {
+            auto* result = reinterpret_cast<PasswordResult*>(lParam);
+            g_password_busy = false;
+            if (result) { send_password_result(L"set", result->ok, result->error); delete result; }
+            return 0;
+        }
         case WM_SIZE:
             if (g_controller) {
                 RECT bounds{};
@@ -137,6 +169,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     // Enable Windows 11 Immersive Dark Titlebar & Mica Backdrop
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    const COLORREF caption = RGB(16, 18, 26), caption_text = RGB(243, 245, 251);
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+    DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &caption_text, sizeof(caption_text));
     DWORD backdrop = 2; /* DWMSBT_MAINWINDOW (Mica) */
     DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
 
@@ -180,7 +215,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                             // can't see file paths, so the host reads them and hands them back.
                             g_webview->add_WebMessageReceived(
                                 Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                    [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                    [hwnd](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                        LPWSTR raw_source = nullptr;
+                                        std::wstring source;
+                                        if (SUCCEEDED(args->get_Source(&raw_source)) && raw_source) source = raw_source;
+                                        CoTaskMemFree(raw_source);
+                                        const std::wstring allowed = L"http://127.0.0.1:17421/";
+                                        const bool trusted = source == allowed || source.rfind(allowed + L"#", 0) == 0;
+                                        LPWSTR raw_message = nullptr;
+                                        if (trusted && SUCCEEDED(args->TryGetWebMessageAsString(&raw_message)) && raw_message) {
+                                            std::wstring message(raw_message); CoTaskMemFree(raw_message);
+                                            if (message == L"runtime-password:capabilities") {
+                                                send_password_result(L"capabilities", true, "");
+                                                return S_OK;
+                                            }
+                                            if (message == L"runtime-password:get") {
+                                                std::string password, error;
+                                                bool ok = !g_password_busy && wsm::runtime::read_runtime_password(wsm::core::resolve_wsm_root(), password, error);
+                                                if (g_password_busy) error = "A password change is in progress.";
+                                                send_password_result(L"get", ok, ok ? password : error);
+                                                return S_OK;
+                                            }
+                                            const std::wstring prefix = L"runtime-password:set:";
+                                            if (message.rfind(prefix, 0) == 0) {
+                                                std::wstring proposed = message.substr(prefix.size());
+                                                std::string password;
+                                                for (wchar_t c : proposed) {
+                                                    if (c < 32 || c > 126) { send_password_result(L"set", false, "Use standard printable characters without line breaks."); return S_OK; }
+                                                    password.push_back(static_cast<char>(c));
+                                                }
+                                                if (g_password_busy.exchange(true)) { send_password_result(L"set", false, "A password change is already in progress."); return S_OK; }
+                                                const std::string root = wsm::core::resolve_wsm_root();
+                                                std::thread([hwnd, root, password] {
+                                                    auto* result = new PasswordResult{};
+                                                    try {
+                                                        result->ok = wsm::runtime::change_runtime_password(root, password, result->error);
+                                                    } catch (...) {
+                                                        result->ok = false;
+                                                        result->error = "The password change stopped unexpectedly. Check the runtime and any pending password file before retrying.";
+                                                    }
+                                                    if (!PostMessageW(hwnd, kPasswordResult, 0, reinterpret_cast<LPARAM>(result))) delete result;
+                                                }).detach();
+                                                return S_OK;
+                                            }
+                                        } else if (raw_message) CoTaskMemFree(raw_message);
                                         ComPtr<ICoreWebView2WebMessageReceivedEventArgs2> a2;
                                         ComPtr<ICoreWebView2ObjectCollectionView> objs;
                                         if (FAILED(ComPtr<ICoreWebView2WebMessageReceivedEventArgs>(args).As(&a2)) ||

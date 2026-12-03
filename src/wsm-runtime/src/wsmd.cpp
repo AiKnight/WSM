@@ -13,6 +13,9 @@
 #include "wsm/runtime_host.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/app_installer.hpp"
+#include "wsm/diagnostic_output.hpp"
+#include "wsm/reims_registry.hpp"
+#include "wsm/usb_passthrough.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -20,6 +23,7 @@
 #include <winioctl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 
 #include <atomic>
@@ -164,7 +168,7 @@ std::string icon_png_cached(const std::string& root, const wsm::runtime::AppBund
     return p == std::string::npos ? std::string{} : d.substr(p);
 }
 
-// Collects logs into %USERPROFILE%\Desktop\WSM-diagnostics-<time>.txt with the user name redacted.
+// Collects logs to the actual Desktop (which can be redirected to OneDrive), with fallbacks.
 bool export_diagnostics(const std::string& root, std::string& out_path) {
     namespace fs = std::filesystem;
     char user[256] = {}; DWORD n = sizeof(user); GetUserNameA(user, &n);
@@ -189,17 +193,24 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     fs::path vmdir = fs::path(root) / "runtime" / "reims-ctl" / "vms" / "wsm-default";
     r << "\n== vm.toml ==\n" << tail(vmdir / "vm.toml", 8192);
     r << "\n== runtime log (tail) ==\n" << tail(vmdir / "logs" / "qemu.log", 64 * 1024);
+    r << "\n== setup log (tail) ==\n" << tail(fs::path(root) / "logs" / "provision.log", 64 * 1024);
     r << "\n== daemon runtime log (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-qemu.log", 32 * 1024);
     r << "\n== serial (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-serial.log", 16 * 1024);
     r << "\n== apps.json ==\n" << tail(fs::path(root) / "runtime" / "config" / "apps.json", 32 * 1024);
     char stamp[32]; SYSTEMTIME st; GetLocalTime(&st);
-    snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    fs::path out = fs::path(prof) / "Desktop" / (std::string("WSM-diagnostics-") + stamp + ".txt");
-    std::ofstream o(out, std::ios::binary);
-    if (!o) return false;
-    o << redact(r.str());
-    out_path = out.string();
-    return true;
+    snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d-%03d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    std::vector<fs::path> locations;
+    PWSTR desktop = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop) locations.emplace_back(desktop);
+    CoTaskMemFree(desktop);
+    std::error_code ec;
+    const fs::path logs = fs::path(root) / "logs";
+    fs::create_directories(logs, ec);
+    locations.push_back(logs);
+    wchar_t temp[MAX_PATH]{};
+    DWORD temp_len = GetTempPathW(MAX_PATH, temp);
+    if (temp_len > 0 && temp_len < MAX_PATH) locations.emplace_back(temp);
+    return wsm::runtime::write_diagnostic_report(locations, std::string("WSM-diagnostics-") + stamp + ".txt", redact(r.str()), out_path);
 }
 
 // The macOS runtime must stay invisible: any top-level window owned by a QEMU process is hidden.
@@ -481,6 +492,18 @@ int main() {
     }
 
     const std::string wsm_root = wsm::core::resolve_wsm_root();
+    // Keep existing installations on their legacy registry; isolate new installations so
+    // another copy's wsm-default cannot block creation or be accidentally controlled.
+    if (!GetEnvironmentVariableA("REIMS_CTL_CONFIG_DIR", nullptr, 0) &&
+        wsm::runtime::should_isolate_reims_registry(wsm_root)) {
+        const auto registry_dir = std::filesystem::path(wsm_root) / "runtime" / "config" / "reims-ctl";
+        std::error_code ec;
+        std::filesystem::create_directories(registry_dir, ec);
+        if (ec || !SetEnvironmentVariableA("REIMS_CTL_CONFIG_DIR", registry_dir.string().c_str())) {
+            std::cerr << "[wsmd] Failed to configure the isolated runtime registry\n";
+            return 1;
+        }
+    }
     const std::string ui_dir = std::filesystem::exists(wsm_root + "\\src\\wsm-manager\\index.html")
         ? (wsm_root + "\\src\\wsm-manager")
         : (wsm_root + "\\ui");
@@ -572,8 +595,28 @@ int main() {
         else std::fprintf(stderr, "[wsmd] Windows drives not shared: %s\n", serr.c_str());
     }
 
-    // Explorer: double-clicking a .dmg/.pkg/.app installs it through wsmlaunch (no console);
-    // WSM starts with Windows so the runtime is warm when an app is opened.
+    const std::string auto_start_file = wsm_root + "\\runtime\\config\\auto-start";
+    const auto configure_startup = [&](bool enabled) {
+        wchar_t me[MAX_PATH]{}; GetModuleFileNameW(nullptr, me, MAX_PATH);
+        const std::string launcher = std::filesystem::path(me).parent_path().string() + "\\wsmlaunch.exe";
+        const std::string expected = "\"" + launcher + "\" --background";
+        HKEY run{};
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
+                            KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &run, nullptr) != ERROR_SUCCESS) return false;
+        LONG result = ERROR_SUCCESS;
+        if (enabled) {
+            result = RegSetValueExA(run, "WSM", 0, REG_SZ, reinterpret_cast<const BYTE*>(expected.c_str()),
+                                    static_cast<DWORD>(expected.size() + 1));
+        } else {
+            char value[4096]{}; DWORD type = 0, size = sizeof(value);
+            if (RegQueryValueExA(run, "WSM", nullptr, &type, reinterpret_cast<BYTE*>(value), &size) == ERROR_SUCCESS &&
+                type == REG_SZ && size > 0 && size < sizeof(value) && _stricmp(value, expected.c_str()) == 0)
+                result = RegDeleteValueA(run, "WSM");
+        }
+        RegCloseKey(run);
+        return result == ERROR_SUCCESS;
+    };
+    // Register file associations; automatic startup is an explicit user preference.
     {
         wchar_t me[MAX_PATH]{};
         GetModuleFileNameW(nullptr, me, MAX_PATH);
@@ -581,14 +624,10 @@ int main() {
         std::string launcher = bin + "\\wsmlaunch.exe";
         std::string assoc_err;
         wsm::runtime::register_windows_shell_associations(launcher, assoc_err);
-        HKEY run{};
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
-                            KEY_SET_VALUE, nullptr, &run, nullptr) == ERROR_SUCCESS) {
-            std::string v = "\"" + launcher + "\" --background";
-            RegSetValueExA(run, "WSM", 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()), static_cast<DWORD>(v.size() + 1));
-            RegCloseKey(run);
-        }
+        configure_startup(std::filesystem::exists(auto_start_file));
     }
+
+    std::atomic<bool> app_scan_busy{false};
 
     // Keeps the runtime warm, like a phone keeps apps in memory: boot it in the background once
     // (so the first app opens in seconds, not minutes), and pause it (vCPUs stopped, no CPU use)
@@ -597,7 +636,7 @@ int main() {
         Sleep(3000);
         std::string e;
         // Only a runtime that finished setup; a half-set-up one belongs to setup.
-        if (runtime.status().state != wsm::runtime::RtState::NotInstalled &&
+        if (std::filesystem::exists(auto_start_file) && runtime.status().state != wsm::runtime::RtState::NotInstalled &&
             std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json"))
             runtime.ensure_running(e);
         int64_t idle_since = 0;
@@ -623,7 +662,7 @@ int main() {
             // Idle = no app window, no install or setup, nothing sent to the runtime for a while
             // (a launch or install step in flight counts as activity). A file switches it off.
             bool idle = st == wsm::runtime::RtState::Running && reached && streamer.window_count() == 0 &&
-                        !installer.busy() && now - streamer.last_activity_ms() > 3 * 60 * 1000 &&
+                        !installer.busy() && !streamer.setup_active() && !app_scan_busy.load() && now - streamer.last_activity_ms() > 3 * 60 * 1000 &&
                         !std::filesystem::exists(wsm_root + "\\runtime\\config\\no-autopause") &&
                         ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
             if (!idle) { idle_since = 0; continue; }
@@ -673,13 +712,18 @@ int main() {
         const std::string hidden_file = wsm_root + "\\runtime\\config\\hidden-apps.txt";
         for (;;) {
             Sleep(20000);
-            if (!streamer.watching() || installer.busy() ||
+            if (!streamer.watching() || streamer.setup_active() || installer.busy() ||
                 !std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json"))
                 continue;
+            struct ScanActivity {
+                std::atomic<bool>& busy;
+                explicit ScanActivity(std::atomic<bool>& b) : busy(b) { busy.store(true); }
+                ~ScanActivity() { busy.store(false); }
+            } scan_activity(app_scan_busy);
             std::string out;
-            if (streamer.quick("for a in /Applications/*.app /Applications/*/*.app; do [ -L \"$a\" ] && continue; "
+            if (streamer.quick("(setopt null_glob; for a in /Applications/*.app /Applications/*/*.app; do [ -L \"$a\" ] && continue; "
                                "i=$(defaults read \"$a/Contents/Info\" CFBundleIdentifier 2>/dev/null) && echo \"APP|$i|$a\"; "
-                               "done 2>/dev/null; true", &out, 30000) != 0)
+                               "done) 2>/dev/null; true", &out, 30000, false) != 0)
                 continue;
             std::set<std::string> hidden;
             {
@@ -702,6 +746,10 @@ int main() {
                     hidden.swap(keep);
                 }
             }
+            // Seed the two built-in apps on a fresh runtime. Respect removals in hidden-apps.txt;
+            // the regular installer imports their real icons and creates the normal shortcuts.
+            out = "APP|com.apple.Safari|/Applications/Safari.app\n"
+                  "APP|com.apple.AppStore|/System/Applications/App Store.app\n" + out;
             std::istringstream lines(out);
             for (std::string l; std::getline(lines, l);) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
@@ -832,6 +880,51 @@ int main() {
             std::string html = read_file_text(ui_dir + "\\setup.html");
             resp = html.empty() ? http_response(404, "Not Found", "Setup not found", "text/plain")
                                 : http_response(200, "OK", html, "text/html; charset=utf-8");
+        } else if ((method == "GET" && path == "/api/usb/devices") ||
+                   (method == "POST" && (path == "/api/usb/attach" || path == "/api/usb/detach"))) {
+            // These QMP devices last only for the current QEMU process.
+            static std::string usb_vm_pid;
+            static std::set<std::string> attached_usb;
+            std::string pid = read_file_text(wsm_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qemu.pid");
+            if (pid != usb_vm_pid) { attached_usb.clear(); usb_vm_pid = pid; }
+            std::vector<wsm::runtime::UsbAppleDevice> devices;
+            if (!wsm::runtime::enumerate_apple_usb(wsm_root, devices)) {
+                resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"USB support is unavailable in this runtime.\"}");
+            } else if (method == "GET") {
+                std::ostringstream out; out << "{\"ok\":true,\"devices\":[";
+                bool first = true;
+                for (const auto& d : devices) {
+                    const std::string id = std::to_string(d.bus) + "-" + std::to_string(d.address) + "-" + std::to_string(d.product);
+                    if (!first) out << ','; first = false;
+                    out << "{\"bus\":" << d.bus << ",\"address\":" << d.address << ",\"product\":" << d.product
+                        << ",\"attached\":" << (attached_usb.count(id) ? "true" : "false") << '}';
+                }
+                out << "]}"; resp = http_response(200, "OK", out.str());
+            } else {
+                unsigned bus = 0, address = 0, product = 0; std::string extra;
+                std::istringstream body(extract_http_body(req));
+                bool valid = bool(body >> bus >> address >> product) && !(body >> extra) && bus <= 255 && address <= 255 && product <= 65535;
+                unsigned found = 0;
+                for (const auto& d : devices) if (d.bus == bus && d.address == address && d.product == product) ++found;
+                const std::string id = std::to_string(bus) + "-" + std::to_string(address) + "-" + std::to_string(product);
+                const std::string qid = "wsmusb_" + std::to_string(bus) + "_" + std::to_string(address) + "_" + std::to_string(product);
+                bool attach = path == "/api/usb/attach";
+                if (!valid || (found != 1 && attach) || pid.empty() ||
+                    std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running") ||
+                    (attach && attached_usb.count(id)) || (!attach && !attached_usb.count(id))) {
+                    resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Device unavailable. Refresh the list and start macOS.\"}");
+                } else {
+                    const std::string command = attach ?
+                        "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid + "\",\"hostbus\":" + std::to_string(bus) + ",\"hostaddr\":" + std::to_string(address) + ",\"vendorid\":1452,\"productid\":" + std::to_string(product) + "}}" :
+                        "{\"execute\":\"device_del\",\"arguments\":{\"id\":\"" + qid + "\"}}";
+                    std::string result;
+                    wsm::core::QmpUnixClient qmp(wsm_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock");
+                    bool ok = qmp.execute(command, result, 10000) && result.find("\"return\"") != std::string::npos;
+                    if (ok) { if (attach) attached_usb.insert(id); else attached_usb.erase(id); }
+                    resp = http_response(ok ? 200 : 409, ok ? "OK" : "Conflict", ok ? "{\"ok\":true}" :
+                        "{\"ok\":false,\"error\":\"Could not connect the device. It may need a compatible WinUSB driver or be in use by Windows.\"}");
+                }
+            }
         } else if (method == "GET" && path == "/api/setup/plan") {
             auto p = provisioner.plan();
             std::ostringstream o;
@@ -940,7 +1033,8 @@ int main() {
             // Runtime state comes from the single runtime owner (reims-ctl); "ready" additionally
             // requires the in-guest helper to be connected.
             std::string state = wsm::runtime::rt_state_name(rt.state);
-            if (rt.state == wsm::runtime::RtState::Running && !streamer.watching()) state = "waiting_for_guest";
+            if (rt.state == wsm::runtime::RtState::Running && (!streamer.watching() || streamer.setup_active())) state = "waiting_for_guest";
+            if (rt.state == wsm::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
                  << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
                  << "\",\"pid\":" << st.pid
@@ -978,8 +1072,23 @@ int main() {
             // A real OS shutdown first: macOS's normal "quit apps" shutdown waits forever on an
             // unsaved-document dialog nobody can see, and then the runtime gets powered off.
             if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
-            std::string e; runtime.shutdown(e);
-            resp = http_response(200, "OK", "{\"ok\":true,\"state\":\"stopped\"}");
+            std::string e; bool ok = runtime.shutdown(e);
+            resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true,\"state\":\"stopped\"}" : "{\"ok\":false,\"error\":\"" + json_escape_str(e) + "\"}");
+        } else if (method == "GET" && path == "/api/settings/auto-start") {
+            resp = http_response(200, "OK", std::string("{\"enabled\":") + (std::filesystem::exists(auto_start_file) ? "true" : "false") + "}");
+        } else if (method == "POST" && path == "/api/settings/auto-start") {
+            const std::string value = extract_http_body(req);
+            if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
+            else {
+                const bool enabled = value == "on";
+                std::error_code ec;
+                if (enabled) { std::filesystem::create_directories(std::filesystem::path(auto_start_file).parent_path(), ec); }
+                bool ok = !ec && configure_startup(enabled);
+                if (ok && enabled) { std::ofstream f(auto_start_file); ok = static_cast<bool>(f); }
+                else if (ok) { std::filesystem::remove(auto_start_file, ec); ok = !ec; }
+                if (!ok && enabled) configure_startup(false);
+                resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            }
         } else if (method == "POST" && path == "/api/vm/compact") {
             // Settings > Free up space: done the next time no Mac app is open for a few minutes.
             std::ofstream(wsm_root + "\\runtime\\config\\compact-pending") << "asked\n";
@@ -1152,7 +1261,7 @@ int main() {
             std::string app_id = extract_http_body(req);
             wsm::runtime::AppBundleInfo gone;
             if (apps.find(app_id, gone)) {
-                wsm::runtime::remove_app_shortcuts(gone.name);
+                wsm::runtime::remove_app_shortcuts(gone.name, gone.id);
                 // Remove the app from the runtime too (only bundles WSM installed in /Applications).
                 // Apps that ship with macOS (Safari, …) are only taken off the library.
                 if (gone.id.rfind("com.apple.", 0) != 0 &&
@@ -1190,6 +1299,8 @@ int main() {
             resp = http_response(200, "OK", installer.status_json());
         } else if (method == "GET" && path == "/api/stream/status") {
             resp = http_response(200, "OK", std::string("{\"watching\":") + (streamer.watching() ? "true" : "false") +
+                                 ",\"setup_active\":" + (streamer.setup_active() ? "true" : "false") +
+                                 ",\"setup_needs_attention\":" + (streamer.setup_needs_attention() ? "true" : "false") +
                                  ",\"windows\":" + std::to_string(streamer.window_count()) +
                                  ",\"frames\":" + std::to_string(streamer.frames_presented()) +
                                  ",\"transport\":\"" + (streamer.vnc_live() ? "vnc" : "screendump") + "\"}");

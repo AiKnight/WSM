@@ -29,6 +29,7 @@ std::string json_escape(const std::string& s) {
             case '\\': out += "\\\\"; break;
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
             default: out.push_back(c); break;
         }
     }
@@ -206,13 +207,24 @@ bool AppRegistry::load() {
         if (colon == std::string::npos) return {};
         auto q1 = l.find('"', colon + 1);
         if (q1 == std::string::npos) return {};
-        auto q2 = l.rfind('"');
-        if (q2 == std::string::npos || q2 <= q1) return {};
-        return l.substr(q1 + 1, q2 - q1 - 1);
+        std::string value;
+        for (size_t i = q1 + 1; i < l.size(); ++i) {
+            char c = l[i];
+            if (c == '"') return value;
+            if (c == '\\' && i + 1 < l.size()) {
+                c = l[++i];
+                if (c == 'n') c = '\n';
+                else if (c == 'r') c = '\r';
+                else if (c == 't') c = '\t';
+            }
+            value += c;
+        }
+        return {};
     };
     while (std::getline(f, line)) {
-        if (line.find('{') != std::string::npos) { cur = AppBundleInfo{}; in_obj = true; }
-        else if (line.find('}') != std::string::npos && in_obj) {
+        const auto start = line.find_first_not_of(" \t\r\n");
+        if (start != std::string::npos && line[start] == '{') { cur = AppBundleInfo{}; in_obj = true; }
+        else if (start != std::string::npos && line[start] == '}' && in_obj) {
             if (!cur.id.empty()) apps_.push_back(cur);
             in_obj = false;
         } else if (in_obj) {

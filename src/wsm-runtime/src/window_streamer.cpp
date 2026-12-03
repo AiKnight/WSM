@@ -1,4 +1,6 @@
 #include "wsm/window_streamer.hpp"
+#include "wsm/setup_assistant.hpp"
+#include "wsm/ssh_private_key.hpp"
 #include "wsm/qmp_unix.hpp"
 
 #include <winsock2.h>
@@ -96,7 +98,7 @@ function bid(pid) {
   var b = (a && a.bundleIdentifier && !a.bundleIdentifier.isNil()) ? ObjC.unwrap(a.bundleIdentifier) : "";
   bundles[pid] = b; return b;
 }
-var last = "", n = 0;
+var last = "", n = 0, lastSetup = null;
 var pb = $.NSPasteboard.generalPasteboard, pbCount = pb.changeCount;
 while (true) {
   if (pb.changeCount != pbCount) {                // the app copied something: send it to Windows
@@ -106,9 +108,11 @@ while (true) {
       out("C " + ObjC.unwrap(t.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0)));
   }
   var l = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0))) || [];
-  var r = [];
+  var r = [], setup = false;
   for (var i = l.length - 1; i >= 0; i--) {   // back to front
     var w = l[i], L = w.kCGWindowLayer, o = w.kCGWindowOwnerName || "";
+    if (L >= 0 && L < 500 && w.kCGWindowAlpha !== 0 &&
+        (o === "Setup Assistant" || o === "SetupAssistantSpringboard")) setup = true;
     // App windows, panels and menus (up to 101); never macOS's own overlays above that (the
     // first-login "Installer Progress" Apple logo is at 993-996 and covers the whole screen).
     if (L < 0 || L >= 500 || L == 20 || L == 24 || L == 25) continue;
@@ -119,6 +123,7 @@ while (true) {
     r.push([w.kCGWindowNumber, w.kCGWindowOwnerPID, L, Math.round(b.X), Math.round(b.Y),
             Math.round(b.Width), Math.round(b.Height), o.replace(/[|;]/g, " "), bid(w.kCGWindowOwnerPID)].join("|"));
   }
+  if (setup !== lastSetup) { out("A " + (setup ? "1" : "0")); lastSetup = setup; }
   var s = r.join(";");
   if (s != last || ++n % 40 == 0) { out("W " + s); last = s; } else out("K");
   delay(0.1);
@@ -232,8 +237,8 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
 WindowStreamer::~WindowStreamer() { stop(); }
 
 std::string WindowStreamer::ssh_base() const {
-    return "C:\\Windows\\System32\\OpenSSH\\ssh.exe -i " + quote_arg(root_ + "\\runtime\\config\\guest\\id_ed25519") +
-           " -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+    return "C:\\Windows\\System32\\OpenSSH\\ssh.exe -i " + quote_arg(ssh_private_key_path(root_)) +
+           " -p 2222 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
            " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 wsm@127.0.0.1 ";
 }
 
@@ -284,8 +289,8 @@ int WindowStreamer::guest_exec(const std::string& command, std::string* out, uin
 
 int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t timeout_ms) const {
     std::string cmd = "C:\\Windows\\System32\\OpenSSH\\scp.exe -q -i " +
-                      quote_arg(root_ + "\\runtime\\config\\guest\\id_ed25519") +
-                      " -P 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
+                      quote_arg(ssh_private_key_path(root_)) +
+                      " -P 2222 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
                       " -o LogLevel=ERROR -o ConnectTimeout=10 " + quote_arg(from) + " " + quote_arg(to);
     Proc p;
     if (!spawn(cmd, p)) return -1;
@@ -318,8 +323,8 @@ void WindowStreamer::kick() {
 
 // One SSH session kept open with a shell on the other end: commands run in milliseconds
 // instead of paying for a new SSH connection (~1 s) each time.
-int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t timeout_ms) {
-    last_activity_ms_.store(now_ms());
+int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t timeout_ms, bool counts_as_activity) {
+    if (counts_as_activity) last_activity_ms_.store(now_ms());
     std::lock_guard<std::mutex> lk(sh_mu_);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!sh_proc_ || WaitForSingleObject(static_cast<HANDLE>(sh_proc_), 0) == WAIT_OBJECT_0) {
@@ -343,7 +348,7 @@ int WindowStreamer::quick(const std::string& command, std::string* out, uint32_t
             if (m != std::string::npos && buf.find('\n', m) != std::string::npos) {
                 int rc = std::atoi(buf.c_str() + m + 11);
                 if (out) *out = buf.substr(0, m);
-                last_activity_ms_.store(now_ms());
+                if (counts_as_activity) last_activity_ms_.store(now_ms());
                 return rc;
             }
             if (PeekNamedPipe(static_cast<HANDLE>(sh_out_), nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
@@ -470,17 +475,11 @@ void WindowStreamer::prewarm_apps() {
 void WindowStreamer::start() {
     if (running_.exchange(true)) return;
     std::filesystem::create_directories(root_ + "\\cache\\tmp");
-    // Windows OpenSSH ignores a private key that other accounts can read.
-    {
-        std::string key = root_ + "\\runtime\\config\\guest\\id_ed25519";
-        std::string cmd = "icacls.exe " + quote_arg(key) + " /inheritance:r /grant:r \"%USERNAME%:F\"";
-        Proc p;
-        if (spawn("cmd.exe /c " + cmd, p)) { WaitForSingleObject(p.process, 10000); close_proc(p); }
-    }
     watch_thread_ = std::thread(&WindowStreamer::watch_loop, this);
     capture_thread_ = std::thread(&WindowStreamer::capture_loop, this);
     vnc_thread_ = std::thread(&WindowStreamer::vnc_loop, this);
     input_thread_ = std::thread(&WindowStreamer::input_loop, this);
+    setup_thread_ = std::thread(&WindowStreamer::setup_assistant_loop, this);
 }
 
 void WindowStreamer::stop() {
@@ -493,6 +492,7 @@ void WindowStreamer::stop() {
     if (watch_thread_.joinable()) watch_thread_.join();
     if (capture_thread_.joinable()) capture_thread_.join();
     if (input_thread_.joinable()) input_thread_.join();
+    if (setup_thread_.joinable()) setup_thread_.join();
 }
 
 std::string WindowStreamer::debug_json() const {
@@ -532,6 +532,7 @@ size_t WindowStreamer::window_count() const {
 
 void WindowStreamer::watch_loop() {
     while (running_.load()) {
+        setup_detection_known_.store(false);
         Proc p;
         if (!spawn(ssh_base() + quote_arg("osascript -l JavaScript -"), p)) { Sleep(2000); continue; }
         watch_proc_ = p.process;
@@ -557,6 +558,10 @@ void WindowStreamer::watch_loop() {
                     }
                     if (!watching_.exchange(true)) {
                         std::thread([this] {
+                            // The first SSH response can arrive before Setup Assistant closes.
+                            // Avoid prewarming an app or cleaning up while its overlay is active.
+                            while (running_.load() && (!setup_detection_known_.load() || setup_active_.load())) Sleep(500);
+                            if (!running_.load()) return;
                             // scp doesn't create folders, and cache cleanup inside macOS can remove it.
                             quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
                             if (copy_to_guest(root_ + "\\src\\wsm-guest\\agent\\wsm-trim.sh", "Library/Caches/WSM/wsm-trim.sh")) {
@@ -577,22 +582,72 @@ void WindowStreamer::watch_loop() {
                         last_clip_ = text;
                     }
                     if (on_guest_clipboard_) on_guest_clipboard_(text);
+                } else if (line == "A 1") {
+                    setup_detection_known_.store(true);
+                    if (!setup_active_.exchange(true)) apply_window_list(kDisconnected);
+                } else if (line == "A 0") {
+                    setup_detection_known_.store(true);
+                    if (setup_active_.exchange(false) && !last_list.empty()) apply_window_list(last_list);
                 } else if (line.rfind("W", 0) == 0) {
                     last_list = line.size() > 2 ? line.substr(2) : std::string();
-                    apply_window_list(last_list);
+                    if (!setup_active_) apply_window_list(last_list);
                 } else if (line == "K") {
                     // Unchanged: apply it again so windows missing from it finish closing.
-                    apply_window_list(last_list);
+                    if (!setup_active_) apply_window_list(last_list);
                 }
             }
         }
         watching_.store(false);
+        setup_detection_known_.store(false);
+        setup_active_.store(false);
+        setup_needs_attention_.store(false);
         watch_proc_ = nullptr;
         TerminateProcess(p.process, 0);
         close_proc(p);
         // Runtime gone (paused/stopped/booting): drop its windows, retry shortly.
         apply_window_list(kDisconnected);  // disconnected: drop windows, quit nothing
         for (int i = 0; i < 30 && running_.load() && !kick_watch_.exchange(false); ++i) Sleep(100);
+    }
+}
+
+void WindowStreamer::setup_assistant_loop() {
+    SetupAssistantStep previous = SetupAssistantStep::Unknown;
+    int matching_frames = 0;
+    int64_t unknown_since = 0;
+    const std::string ppm = root_ + "\\cache\\tmp\\wsm-setup-guard.ppm";
+    wsm::core::QmpUnixClient q(root_ + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock");
+    while (running_.load()) {
+        if (!watching_ || !setup_active_) {
+            previous = SetupAssistantStep::Unknown; matching_frames = 0; unknown_since = 0;
+            setup_needs_attention_.store(false); Sleep(500); continue;
+        }
+        if (!unknown_since) unknown_since = now_ms();
+        if (now_ms() - unknown_since > 90000) setup_needs_attention_.store(true);
+        std::string error;
+        if (!q.capture_screendump_ppm(ppm, error)) { matching_frames = 0; Sleep(1000); continue; }
+        std::ifstream f(ppm, std::ios::binary);
+        std::string magic; int w = 0, h = 0, max = 0;
+        f >> magic >> w >> h >> max; f.get();
+        if (magic != "P6" || w < 160 || h < 90 || w > 8192 || h > 8192 || max != 255) { matching_frames = 0; Sleep(1000); continue; }
+        std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3);
+        f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+        if (static_cast<size_t>(f.gcount()) != pixels.size()) { matching_frames = 0; Sleep(1000); continue; }
+        const auto action = recognize_setup_assistant(pixels.data(), w, h);
+        // The initial country screen is a detection marker, never an actionable button.
+        if (action.step == SetupAssistantStep::Unknown || action.step == SetupAssistantStep::Country) {
+            previous = action.step; matching_frames = 0;
+            Sleep(1000); continue;
+        }
+        unknown_since = 0; setup_needs_attention_.store(false);
+        matching_frames = action.step == previous ? matching_frames + 1 : 1;
+        previous = action.step;
+        if (matching_frames >= 2 && setup_active_.load() && watching_.load()) {
+            // Only these exact setup screens are handled. Unknown screens, including legal or
+            // account-specific prompts, are left untouched; never guess at a blue button.
+            q.send_mouse_click(action.x, action.y);
+            previous = SetupAssistantStep::Unknown; matching_frames = 0;
+            Sleep(2500);
+        } else Sleep(1000);
     }
 }
 

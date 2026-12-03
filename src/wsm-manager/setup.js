@@ -180,6 +180,7 @@ function animatePercent(to) {
   const from = S.shown;
   const t0 = performance.now(), dur = reduceMotion ? 0 : 900;
   const step = (t) => {
+    if (document.getElementById("ring")?.classList.contains("indeterminate")) return;
     const k = dur ? Math.min(1, (t - t0) / dur) : 1;
     const v = Math.round(from + (to - from) * (1 - Math.pow(1 - k, 3)));
     el.textContent = v + "%";
@@ -194,14 +195,21 @@ async function poll() {
   const s = await api("/api/setup/progress");
   const ring = document.getElementById("ring"); if (!ring) return;
   const pct = Math.max(1, Math.min(100, Math.round(s.percent || 0)));
-  ring.style.strokeDashoffset = String(534 * (1 - pct / 100));
-  animatePercent(pct);
+  // Download progress belongs to individual files; copy progress is estimated from time.
+  // Neither is a truthful percentage of the whole installation.
+  const indeterminate = s.state === "downloading" || s.state === "copying";
+  ring.classList.toggle("indeterminate", indeterminate);
+  ring.style.strokeDashoffset = indeterminate ? "390" : String(534 * (1 - pct / 100));
+  if (indeterminate) document.getElementById("pct").textContent = "…";
+  else animatePercent(pct);
   document.getElementById("eta").textContent = s.title || "Working";
   document.getElementById("detail").textContent = s.detail || "";
+  // Recovery and first-run choices are handled automatically by the runtime.
+  const phasePct = s.state === "downloading" ? 8 : pct;
   document.querySelectorAll("#phases li").forEach((li, i, all) => {
     const at = +li.dataset.at, next = i + 1 < all.length ? +all[i + 1].dataset.at : 101;
-    li.classList.toggle("done", pct >= next || s.state === "ready");
-    li.classList.toggle("now", pct >= at && pct < next && s.state !== "ready");
+    li.classList.toggle("done", phasePct >= next || s.state === "ready");
+    li.classList.toggle("now", phasePct >= at && phasePct < next && s.state !== "ready");
   });
   const err = document.getElementById("err");
   if (s.state === "failed") {

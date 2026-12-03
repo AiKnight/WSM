@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
         wsm::runtime::AppRegistry reg;
         reg.load();
         for (const auto& a : reg.list()) {
-            wsm::runtime::remove_app_shortcuts(a.name);
+            wsm::runtime::remove_app_shortcuts(a.name, a.id);
             std::string ico = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + a.id + ".ico";
             if (!std::filesystem::exists(ico) && !a.icon_path.empty()) wsm::runtime::convert_icns_to_ico(a.icon_path, ico);
             std::string lnk;

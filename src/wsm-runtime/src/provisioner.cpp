@@ -1,6 +1,8 @@
 #include "wsm/provisioner.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/setup_assistant.hpp"
+#include "wsm/ssh_private_key.hpp"
 
 #include <windows.h>
 
@@ -170,7 +172,12 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
             if (b < pct) {
                 double v = atof(acc.substr(b, pct - b).c_str());
                 std::lock_guard<std::mutex> l(mu_);
-                if (snap_.state == ProvState::Downloading) snap_.percent = 2 + v * 0.38;
+                // reims-ctl reports percentages for individual download/verification steps,
+                // not the total installer. They can legitimately return to zero.
+                if (snap_.state == ProvState::Downloading && v >= 0 && v <= 100) {
+                    snap_.detail = "Current download step: " + acc.substr(b, pct - b) +
+                        "% (the download has several steps)";
+                }
             }
         }
     }
@@ -232,21 +239,24 @@ bool Provisioner::guest_shell(const std::string& cmd) {
     // Paint neutral first so a stale green from a previous command can't be misread.
     std::string line = std::string(kColourFns) + " printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H'; ( " + cmd + " ) && G || R";
     log("guest$ " + cmd);
-    // Clear any partial line or unclosed-quote continuation prompt (>) from an interrupted
-    // command or retry before typing into Terminal.
-    q.send_key_combo({"ctrl", "c"}, 40);
-    Sleep(200);
     // Keystrokes reach the guest after type_ascii_text returns, so the previous command's green
     // could still be on screen when the next verdict is read, and pass a command that hadn't
     // even run yet. Clear to neutral first and wait until the screen really shows no verdict.
     // (The leading empty line also absorbs a keystroke lost while Terminal's window comes up.)
-    if (!q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n")) return false;
+    if (!q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n")) {
+        log("failed to send Recovery Terminal reset command");
+        return false;
+    }
     for (int i = 0; i < 60; ++i) {
         std::vector<uint8_t> px; int w = 0, h = 0;
         if (screen_dump(px, w, h) && read_verdict(px, w, h) == Verdict::None) break;
         Sleep(1000);
     }
-    return q.type_ascii_text(line + "\n");
+    if (!q.type_ascii_text(line + "\n")) {
+        log("failed to send Recovery Terminal command");
+        return false;
+    }
+    return true;
 }
 
 // Waits for the colour verdict of the last guest_shell command.
@@ -291,7 +301,7 @@ bool Provisioner::open_recovery_terminal() {
     for (int attempt = 0; attempt < 4; ++attempt) {
         q.send_key_qcode("esc");
         Sleep(800);
-        q.send_key_combo({"shift", "meta_l", "t"}, 100);
+        if (!q.send_key_combo({"shift", "meta_l", "t"}, 100)) log("couldn't send Recovery Terminal shortcut");
         Sleep(6000);
         if (!terminal_visible()) {
             q.send_mouse_click(static_cast<int>(122.0 / 872 * 32767), static_cast<int>(7.0 / 492 * 32767));
@@ -301,8 +311,7 @@ bool Provisioner::open_recovery_terminal() {
         }
         if (terminal_visible()) {
             Sleep(3000);
-            guest_shell("true");
-            if (wait_verdict(this, dump, 30, nullptr) == Verdict::Green) return true;
+            if (guest_shell("true") && wait_verdict(this, dump, 30, nullptr) == Verdict::Green) return true;
         }
         log("Terminal not confirmed, retrying");
         q.send_key_qcode("esc");
@@ -320,8 +329,17 @@ bool Provisioner::step_create_runtime() {
         p.reuse_installer ? "Preparing macOS" : "Downloading macOS from Apple",
         p.reuse_installer ? "Using the installer already on this PC" : "About 19.7 GB");
     // reims-util reuses a complete installer image in the downloads folder and resumes a partial one.
-    int rc = reims("create wsm-default --macos tahoe --offline --memory 5G --cpus 4 --ssh-port 2222 --network false");
-    if (rc != 0) { fail("macOS couldn't be prepared. Check the internet connection and free space, then try again."); return false; }
+    std::string create_output;
+    // The first macOS boot can speak Setup Assistant prompts before the account exists.
+    // Keep only this VM silent during installation; enable its audio after offline setup.
+    int rc = reims("create wsm-default --macos tahoe --offline --memory 5G --cpus 4 --ssh-port 2222 --network false --audio false", &create_output);
+    if (rc != 0) {
+        if (create_output.find("a VM named wsm-default already exists") != std::string::npos)
+            fail("A WSM runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
+        else
+            fail("macOS couldn't be prepared. Save a diagnostic report to check what went wrong, then try again.");
+        return false;
+    }
     reims("set wsm-default --env REIMS_VGPU_WINDOW=1");
     return true;
 }
@@ -342,33 +360,48 @@ bool Provisioner::step_boot_recovery() {
 
 bool Provisioner::step_install() {
     auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
+    auto verdict = [this, &dump](int timeout, const char* step, const std::function<void(int)>& tick) {
+        const auto result = wait_verdict(this, dump, timeout, tick);
+        log(std::string(step) + " verdict: " + (result == Verdict::Green ? "success" : result == Verdict::Red ? "command failed" : "no verdict before timeout"));
+        return result;
+    };
+    // Inspect structured diskutil data, not human-readable labels which vary across macOS
+    // versions. The exact mount point and writable flag both have to match.
+    const std::string pick_target =
+        "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
+        "I=$(diskutil info -plist \"$c\" 2>/dev/null) || continue; "
+        "M=$(printf '%s' \"$I\" | plutil -extract MountPoint raw -o - - 2>/dev/null); "
+        "W=$(printf '%s' \"$I\" | plutil -extract WritableVolume raw -o - - 2>/dev/null); "
+        "[ \"$M\" = \"$c\" ] && [ \"$W\" = true ] && V=$c; done; [ -n \"$V\" ]";
     set(ProvState::PreparingDisk, 46, "Preparing the disk");
     // The system disk is the internal physical disk that holds neither OpenCore nor the installer.
     // If it already carries "Macintosh HD" with the Install app (an interrupted earlier run), keep it.
-    guest_shell(
-        "if [ -d '/Volumes/Macintosh HD/Applications' ] || [ -d /Volumes/MacintoshHD/Applications ]; then true; else "
+    if (!guest_shell(
+        "if ( " + pick_target + " ); then true; "
+        "elif [ -e '/Volumes/Macintosh HD' ] || [ -e /Volumes/MacintoshHD ]; then false; else "
         "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
         "diskutil list $d | grep -qE 'OPENCORE|Installer|RECOVERY' || T=$d; done; "
-        "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi");
-    if (wait_verdict(this, dump, 180, nullptr) != Verdict::Green) { fail("The disk for macOS couldn't be prepared."); return false; }
+        "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi")) {
+        fail("WSM couldn't send the disk preparation command. Save a diagnostic report."); return false;
+    }
+    if (verdict(180, "disk preparation", nullptr) != Verdict::Green) { fail("The disk for macOS couldn't be prepared."); return false; }
 
     // Resolve the verified target: a mounted, writable volume (never a bare directory on the
     // read-only Recovery root, which is what made the old script fail with //Install.XXXX).
-    const std::string pick_target =
-        "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
-        "diskutil info \"$c\" 2>/dev/null | grep -qE '(Volume Read-Only|Read-Only Volume): *No' && V=$c; done; [ -n \"$V\" ]";
-    guest_shell(pick_target);
-    if (wait_verdict(this, dump, 60, nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
+    if (!guest_shell(pick_target)) { fail("WSM couldn't check the prepared disk. Save a diagnostic report."); return false; }
+    if (verdict(60, "disk selection", nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
 
     set(ProvState::CopyingInstaller, 50, "Copying the installer", "This takes a few minutes");
-    guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app 2>/dev/null | head -1); "
-                "if [ -z \"$A\" ]; then L=\"${V}Applications\"; mkdir -p \"$V/Applications\"; ln -sfn \"$V/Applications\" \"$L\"; "
+    if (!guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app 2>/dev/null | head -1); "
+                "if [ -z \"$A\" ] || [ ! -x \"$A/Contents/Resources/startosinstall\" ]; then L=\"${V}Applications\"; mkdir -p \"$V/Applications\"; ln -sfn \"$V/Applications\" \"$L\"; "
                 "CM_BUILD=CM_BUILD installer -pkg /Volumes/Installer/InstallAssistant.pkg -target \"$V\"; rm -f \"$L\"; "
                 "A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1); fi; "
                 "[ -f \"$A/Contents/SharedSupport/SharedSupport.dmg\" ] || { mkdir -p \"$A/Contents/SharedSupport\"; "
                 "cp /Volumes/Installer/InstallAssistant.pkg \"$A/Contents/SharedSupport/SharedSupport.dmg\"; }; "
-                "chmod -R 755 \"$A\" && [ -x \"$A/Contents/Resources/startosinstall\" ]");
-    if (wait_verdict(this, dump, 1800, [this](int t) {
+                "chmod -R 755 \"$A\" && [ -x \"$A/Contents/Resources/startosinstall\" ]")) {
+        fail("WSM couldn't send the installer copy command. Save a diagnostic report."); return false;
+    }
+    if (verdict(1800, "installer copy", [this](int t) {
             std::lock_guard<std::mutex> l(mu_); snap_.percent = 50 + std::min(8.0, t / 60.0); }) != Verdict::Green) {
         fail("The macOS installer couldn't be copied to the disk."); return false;
     }
@@ -376,8 +409,11 @@ bool Provisioner::step_install() {
     // License acceptance was given explicitly by the user in the setup wizard (recorded in
     // runtime\config\license-acceptance.json) before begin() could be called.
     set(ProvState::Installing, 58, "Installing macOS", "Your PC can be used normally meanwhile");
-    guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
-                "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"");
+    if (!guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
+                "{ \"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\" > /tmp/wsm-install.log 2>&1 || "
+                "{ tail -n 16 /tmp/wsm-install.log; sleep 15; false; }; }")) {
+        fail("WSM couldn't start the macOS installation command. Save a diagnostic report."); return false;
+    }
     return true;
 }
 
@@ -387,22 +423,58 @@ bool Provisioner::step_wait_first_boot() {
     // stays up with the disk quiet.
     uint64_t start = disk_bytes(), last = start;
     auto quiet_since = std::chrono::steady_clock::now();
-    for (int t = 0; t < 4 * 3600; t += 20) {
-        Sleep(20000);
+    for (int t = 0; t < 4 * 3600;) {
+        const int interval = t < 180 ? 5 : 20;
+        Sleep(interval * 1000); t += interval;
         if (!vm_running()) {  // the guest powered off rather than restarting: start it again
             log("runtime stopped during install; starting it again");
             reims("start wsm-default");
             continue;
         }
+        // Recovery paints a red verdict when startosinstall fails. A lit red screen is not a
+        // successful first boot; keep the screen for diagnostics and stop instead of claiming 95%.
+        std::vector<uint8_t> frame; int frame_w = 0, frame_h = 0;
+        const bool captured = screen_dump(frame, frame_w, frame_h);
+        const auto screen_verdict = captured ? read_verdict(frame, frame_w, frame_h) : Verdict::None;
+        if (captured && screen_verdict == Verdict::None && t <= 180) {
+            std::error_code ec;
+            fs::create_directories(root_ + "\\logs", ec);
+            fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\last-installer-screen.ppm",
+                          fs::copy_options::overwrite_existing, ec);
+        }
+        if (captured && screen_verdict == Verdict::Red) {
+            std::error_code ec;
+            fs::create_directories(root_ + "\\logs", ec);
+            fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\installer-error-screen.ppm",
+                          fs::copy_options::overwrite_existing, ec);
+            fail("The macOS installer reported an error before first boot. Save a diagnostic report.");
+            return false;
+        }
         uint64_t now = disk_bytes();
-        double grown = static_cast<double>(now - start) / (14.0 * 1024 * 1024 * 1024);
+        const uint64_t grown_bytes = now > start ? now - start : 0;
+        double grown = static_cast<double>(grown_bytes) / (14.0 * 1024 * 1024 * 1024);
         {
             std::lock_guard<std::mutex> l(mu_);
             snap_.percent = std::max(snap_.percent, std::min(92.0, 58 + grown * 34));
         }
+        const auto setup_screen = captured ? recognize_setup_assistant(frame.data(), frame_w, frame_h) : SetupAssistantAction{};
+        if (captured && (setup_screen.step == SetupAssistantStep::Country || setup_screen.step == SetupAssistantStep::AgeRange)) {
+            Sleep(2000);
+            std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
+            if (screen_dump(confirmation, cw, ch) &&
+                recognize_setup_assistant(confirmation.data(), cw, ch).step == SetupAssistantStep::Country) {
+                log("macOS initial country setup detected; starting WSM account setup");
+                return true;
+            }
+        }
         if (now != last) { last = now; quiet_since = std::chrono::steady_clock::now(); }
         auto quiet = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - quiet_since).count();
-        if (now - start > 6ull * 1024 * 1024 * 1024 && quiet > 240 && screen_fraction_nonblack() > 0.05) return true;
+        // A quiet qcow2 may still be actively written within already allocated blocks. Recovery
+        // Terminal remaining on screen means startosinstall has not reached first boot yet.
+        // File size and a lit screen do not prove installation has completed. Wake a sleeping
+        // display and wait for a positively recognised initial setup screen instead.
+        if (quiet > 240 && captured && screen_fraction_nonblack() <= 0.05)
+            wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_key_qcode("shift");
     }
     fail("Installing macOS took longer than 4 hours and was stopped.");
     return false;
@@ -461,7 +533,7 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
         if (rc != 0 || !fs::exists(key + ".pub", ec)) { err = "Windows' OpenSSH client (ssh-keygen) isn't available."; return false; }
     }
     // OpenSSH refuses a private key other accounts can read.
-    run_quiet("cmd.exe /c icacls.exe \"" + key + "\" /inheritance:r /grant:r \"%USERNAME%:F\"", 15000);
+    if (ssh_private_key_path(root_).empty()) { err = "WSM couldn't protect its private SSH key."; return false; }
     // The runtime account's password (only for auto-login; WSM itself logs in with the key).
     std::string pw = read_all(pwfile);
     while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r' || pw.back() == ' ')) pw.pop_back();
@@ -570,7 +642,7 @@ bool Provisioner::boot_into_recovery() {
                 uint64_t before = sig, after = 0;
                 q.send_key_qcode("esc");
                 Sleep(800);
-                q.send_key_combo({"shift", "meta_l", "t"}, 100);
+                if (!q.send_key_combo({"shift", "meta_l", "t"}, 100)) log("couldn't send Recovery Terminal shortcut");
                 Sleep(6000);
                 signature(after);
                 bool term = terminal_visible();
@@ -592,31 +664,31 @@ bool Provisioner::boot_into_recovery() {
 }
 
 bool Provisioner::ssh_ok(uint32_t timeout_ms) const {
-    std::string cmd = "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -i \"" + root_ + "\\runtime\\config\\guest\\id_ed25519\"" +
-                      " -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return false;
+    std::string cmd = "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -i \"" + key + "\"" +
+                      " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
                       " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
                       // sshd answers before anyone is signed in: ready means WSM's account owns the
                       // desktop (auto-login got past any first-run screen) and sudo needs no password.
-                      " wsm@127.0.0.1 \"sudo -n true && [ \\\"$(stat -f %Su /dev/console)\\\" = wsm ]\"";
+                      " wsm@127.0.0.1 \"sudo -n true && [ \\\"$(stat -f %Su /dev/console)\\\" = wsm ] && "
+                      "pgrep -x Finder >/dev/null && ! pgrep -x 'Setup Assistant' >/dev/null && "
+                      "! pgrep -x SetupAssistantSpringboard >/dev/null\"";
     return run_quiet(cmd, timeout_ms) == 0;
 }
 
-// Apple's first-run screens put their action ("Get Started", "Continue") in a filled blue
-// button in the lower half. Click the centre of the largest such area, if there is one.
+// Only act on an exactly recognised setup screen, never an arbitrary blue button.
 bool Provisioner::click_blue_button() {
     std::vector<uint8_t> px; int w = 0, h = 0;
     if (!screen_dump(px, w, h)) return false;
-    long sx = 0, sy = 0, n = 0;
-    for (int y = h / 2; y < h; y += 2)
-        for (int x = w / 4; x < w * 3 / 4; x += 2) {
-            const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
-            if (p[2] > 190 && p[0] < 60 && p[1] > 90 && p[1] < 170) { sx += x; sy += y; ++n; }
-        }
-    if (n < 150) return false;   // nothing button-sized
-    int cx = static_cast<int>(sx / n), cy = static_cast<int>(sy / n);
-    log("clicking the blue button at " + std::to_string(cx) + "," + std::to_string(cy));
-    wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_mouse_click(cx * 32767 / w, cy * 32767 / h);
-    return true;
+    const auto first = recognize_setup_assistant(px.data(), w, h);
+    if (first.step == SetupAssistantStep::Unknown || first.step == SetupAssistantStep::Country) return false;
+    Sleep(500);
+    if (!screen_dump(px, w, h)) return false;
+    const auto second = recognize_setup_assistant(px.data(), w, h);
+    if (second.step != first.step || second.x != first.x || second.y != first.y) return false;
+    log("handling a recognised first-sign-in setup screen");
+    return wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_mouse_click(first.x, first.y);
 }
 
 bool Provisioner::step_first_boot_setup() {
@@ -634,9 +706,20 @@ bool Provisioner::step_first_boot_setup() {
     bool ok = boot_into_recovery();
     if (ok) {
         set(ProvState::FirstBoot, 95, "Setting up macOS for WSM", "Account, sign-in and remote access");
-        auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
-        guest_shell("P=$(dirname \"$(ls /Volumes/*/wsm-offline-setup.sh | head -1)\") && sh \"$P/wsm-offline-setup.sh\" \"$P\"");
-        ok = wait_verdict(this, dump, 300, nullptr) == Verdict::Green;
+        auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) {
+            if (!screen_dump(p, w, h)) return false;
+            if (read_verdict(p, w, h) == Verdict::None) {
+                std::error_code ec;
+                fs::create_directories(root_ + "\\logs", ec);
+                fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\last-account-screen.ppm",
+                              fs::copy_options::overwrite_existing, ec);
+            }
+            return true;
+        };
+        ok = guest_shell("P=$(dirname \"$(ls /Volumes/*/wsm-offline-setup.sh | head -1)\") && "
+                         "{ sh \"$P/wsm-offline-setup.sh\" \"$P\" > /tmp/wsm-offline.log 2>&1 || "
+                         "{ tail -n 16 /tmp/wsm-offline.log; sleep 15; false; }; }") &&
+             wait_verdict(this, dump, 300, nullptr) == Verdict::Green;
         if (!ok) err = "macOS couldn't be set up for WSM.";
     } else {
         err = "WSM couldn't start macOS's recovery system to finish the setup.";
@@ -663,6 +746,15 @@ bool Provisioner::step_first_boot_setup() {
     if (!ok) { fail(err); return false; }
 
     set(ProvState::FirstBoot, 96, "Starting macOS", "First sign-in");
+    // The SSH forward is present only when networking is enabled at the next boot.
+    if (reims("set " + vm_ + " --network true") != 0) {
+        fail("WSM couldn't enable the macOS runtime's network for first sign-in.");
+        return false;
+    }
+    if (reims("set " + vm_ + " --audio true") != 0) {
+        fail("WSM couldn't enable audio for the macOS runtime.");
+        return false;
+    }
     if (!restart_vm()) { fail("macOS didn't start after setup."); return false; }
     // Signed in when WSM's key works (and sudo needs no password). Apple's first-run screen may
     // still want one "Get Started" click; press it when it shows.

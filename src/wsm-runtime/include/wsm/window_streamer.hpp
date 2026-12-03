@@ -51,7 +51,8 @@ public:
     int guest_exec(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 60000,
                    const std::function<void(const std::string&)>& on_line = {}) const;
     // Runs a short command over the persistent shell session (fast path). Returns exit code.
-    int quick(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 15000);
+    int quick(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 15000,
+              bool counts_as_activity = true);
     // Copies a file into / out of the runtime user's home (remote paths relative to $HOME).
     bool copy_to_guest(const std::string& local, const std::string& remote_rel) const;
     bool copy_from_guest(const std::string& remote, const std::string& local) const;
@@ -67,6 +68,8 @@ public:
     void kick();
 
     bool watching() const noexcept { return watching_.load(); }
+    bool setup_active() const noexcept { return setup_active_.load(); }
+    bool setup_needs_attention() const noexcept { return setup_needs_attention_.load(); }
     // Monotonic ms (steady_clock) of the last command, copy or input sent to the runtime.
     int64_t last_activity_ms() const noexcept { return last_activity_ms_.load(); }
     size_t window_count() const;
@@ -97,6 +100,7 @@ private:
     };
 
     void watch_loop();
+    void setup_assistant_loop();
     void capture_loop();
     void vnc_loop();
     void input_loop();
@@ -114,6 +118,9 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> watching_{false};
+    std::atomic<bool> setup_active_{false};
+    std::atomic<bool> setup_detection_known_{false};
+    std::atomic<bool> setup_needs_attention_{false};
     std::atomic<uint64_t> frames_{0};
     std::atomic<int64_t> last_input_ms_{0};
     // Diagnostics (ms): last screendump's duration, and input -> first presented change.
@@ -182,7 +189,7 @@ private:
     std::deque<std::string> in_q_;
 
     void* watch_proc_ = nullptr;  // HANDLE of the ssh process
-    std::thread watch_thread_, capture_thread_, input_thread_;
+    std::thread watch_thread_, capture_thread_, input_thread_, setup_thread_;
 };
 
 } // namespace wsm::runtime

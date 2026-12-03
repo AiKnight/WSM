@@ -111,8 +111,14 @@ for a in ${(u)installed}; do
     ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null)
     [[ -z "$id" ]] && continue
     png="$icons/$id.png"
-    # The icon exactly as Finder shows it (works for .icns and asset-catalog icons).
-    osascript -l JavaScript - "$a" "$png" >/dev/null 2>&1 <<'JXA'
+    # Prefer an app's own .icns: sips does not need a fully started graphical session.
+    iconfile=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist" 2>/dev/null)
+    [[ -n "$iconfile" && "$iconfile" != *.icns ]] && iconfile="$iconfile.icns"
+    [[ -n "$iconfile" && -f "$a/Contents/Resources/$iconfile" ]] && \
+        /usr/bin/sips -s format png "$a/Contents/Resources/$iconfile" --out "$png" >/dev/null 2>&1 || true
+    # Fall back to Finder's icon for apps using asset catalogs.
+    if [[ ! -s "$png" ]]; then
+    osascript -l JavaScript - "$a" "$png" >/dev/null 2>&1 <<'JXA' &
 ObjC.import('AppKit');
 function run(argv) {
   var img = $.NSWorkspace.sharedWorkspace.iconForFile(argv[0]);
@@ -126,5 +132,13 @@ function run(argv) {
   rep.representationUsingTypeProperties(4, $()).writeToFileAtomically(argv[1], true);
 }
 JXA
+    # AppKit may hang during a fresh macOS login. A missing icon must not block app registration.
+    icon_pid=$!
+    ( sleep 30; kill "$icon_pid" 2>/dev/null ) &
+    icon_watchdog=$!
+    wait "$icon_pid" 2>/dev/null || true
+    kill "$icon_watchdog" 2>/dev/null || true
+    wait "$icon_watchdog" 2>/dev/null || true
+    fi
     printf 'APP %s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$ver" "$a" "$png"
 done

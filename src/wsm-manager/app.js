@@ -21,6 +21,7 @@ async function api(path, opts = {}) {
 const RUNTIME_COPY = {
   ready:             { tone: "ready", text: "Ready" },
   waiting_for_guest: { tone: "busy",  text: "Waking up…" },
+  setup_attention:  { tone: "bad",   text: "macOS setup needs attention · save a diagnostic report in Settings" },
   booting:           { tone: "busy",  text: "Waking up…" },
   starting:          { tone: "busy",  text: "Waking up…" },
   stopping:          { tone: "busy",  text: "Going to sleep…" },
@@ -32,7 +33,7 @@ const RUNTIME_COPY = {
 
 function renderStatus() {
   let s = RUNTIME_COPY[state.runtime] || { tone: "idle", text: "Checking the runtime…" };
-  if (state.setup && state.setup.running) s = { tone: "busy", text: `Installing the runtime · ${Math.round(state.setup.percent || 0)}%` };
+  if (state.setup && state.setup.running) s = { tone: "busy", text: state.setup.state === "downloading" ? "Downloading macOS…" : `Installing the runtime · ${Math.round(state.setup.percent || 0)}%` };
   if (state.runtime === "ready" && state.running.size) s = { tone: "ready", text: `Ready · ${state.running.size} open` };
   const pill = $("status");
   pill.dataset.tone = s.tone;
@@ -41,7 +42,7 @@ function renderStatus() {
   if (s.action) { a.hidden = false; a.textContent = s.action[0]; a.onclick = s.action[1]; } else a.hidden = true;
 
   $("rt-state").textContent = s.text;
-  const awake = ["ready", "waiting_for_guest", "booting", "starting"].includes(state.runtime);
+  const awake = ["ready", "waiting_for_guest", "setup_attention", "booting", "starting"].includes(state.runtime);
   $("rt-toggle").textContent = awake ? "Sleep" : "Wake";
 }
 
@@ -90,11 +91,18 @@ function makeTile(app, i, firstPaint) {
   const img = node.querySelector("img");
   img.crossOrigin = "anonymous";
   img.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}`;
-  img.onload = () => node.style.setProperty("--glow", sampleGlow(img, app.id));
+  img.onload = () => {
+    img.hidden = false;
+    node.querySelector(".fallback-icon")?.remove();
+    delete node.dataset.iconRetry;
+    node.style.setProperty("--glow", sampleGlow(img, app.id));
+  };
   img.onerror = () => {
+    if (node.querySelector(".fallback-icon")) return;
     const f = document.createElement("span");
     f.className = "fallback-icon"; f.textContent = initials(app.name);
-    img.replaceWith(f);
+    img.hidden = true; img.after(f);
+    node.dataset.iconRetry = String(Date.now() + 30000);
   };
   if (state.glow.has(app.id)) node.style.setProperty("--glow", state.glow.get(app.id));
   if (state.justInstalled.has(app.id)) { node.classList.add("pop"); state.justInstalled.delete(app.id); }
@@ -105,6 +113,10 @@ function makeTile(app, i, firstPaint) {
 }
 
 function syncTileState(node, app) {
+  if (node.dataset.iconRetry && Date.now() >= Number(node.dataset.iconRetry)) {
+    node.dataset.iconRetry = String(Date.now() + 30000);
+    node.querySelector("img").src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&t=${Date.now()}`;
+  }
   const busy = state.busy.has(app.id);
   const running = state.running.has(app.name);
   node.toggleAttribute("data-busy", busy);
@@ -131,9 +143,9 @@ function installTile(job) {
 function renderApps() {
   const shelf = $("shelf");
   const installing = state.install && state.install.running;
-  const any = state.apps.length > 0 || installing;
-  $("empty").hidden = any;
-  shelf.hidden = !any;
+  // The shelf also contains the built-in app suggestions and Add app on a fresh install.
+  $("empty").hidden = true;
+  shelf.hidden = false;
   $("count").hidden = state.apps.length === 0;
   $("count").textContent = state.apps.length;
 
@@ -283,7 +295,32 @@ async function pollInstall() {
 
 // Drop a Mac app anywhere on the window to install it. The page can't see file paths, so it
 // hands the files to WSM's window, which posts the real path back.
-window.chrome?.webview?.addEventListener("message", (e) => { if (e.data?.installPath) installFile(e.data.installPath); });
+window.chrome?.webview?.addEventListener("message", (e) => {
+  if (e.data?.installPath) installFile(e.data.installPath);
+  if (e.data?.type !== "runtimePassword") return;
+  const message = $("password-message");
+  if (e.data.action === "capabilities") {
+    $("macos-account-settings").hidden = !e.data.ok;
+  } else if (e.data.action === "get") {
+    if (!$("settings").classList.contains("open")) return;
+    if (e.data.ok) {
+      $("runtime-password").value = e.data.password;
+      $("runtime-password").type = "text";
+      $("show-runtime-password").textContent = "Hide";
+      message.textContent = "";
+    } else message.textContent = e.data.message || "Password is unavailable.";
+  } else if (e.data.action === "set") {
+    $("save-runtime-password").disabled = false;
+    message.textContent = e.data.ok ? "Password updated." : (e.data.message || "Password could not be changed.");
+    if (e.data.ok) {
+      $("new-runtime-password").value = ""; $("confirm-runtime-password").value = "";
+      $("password-change-form").hidden = true;
+      $("runtime-password").value = ""; $("runtime-password").type = "password";
+      $("show-runtime-password").textContent = "Show";
+    }
+  }
+});
+window.chrome?.webview?.postMessage("runtime-password:capabilities");
 let dragDepth = 0;
 document.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; document.body.classList.add("dropping"); });
 document.addEventListener("dragover", (e) => e.preventDefault());
@@ -333,7 +370,13 @@ function setSettings(open) {
   $("settings").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   requestAnimationFrame(() => $("scrim").classList.toggle("show", open));
-  if (open) $("close-settings").focus();
+  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); }
+  else {
+    $("runtime-password").value = ""; $("runtime-password").type = "password";
+    $("show-runtime-password").textContent = "Show";
+    $("new-runtime-password").value = ""; $("confirm-runtime-password").value = "";
+    $("password-change-form").hidden = true; $("password-message").textContent = "";
+  }
 }
 $("open-settings").onclick = () => setSettings(true);
 $("close-settings").onclick = () => setSettings(false);
@@ -345,14 +388,83 @@ async function restartRuntime() {
   refreshRuntime();
 }
 $("rt-toggle").onclick = async () => {
-  const awake = ["ready", "waiting_for_guest", "booting", "starting"].includes(state.runtime);
+  const awake = ["ready", "waiting_for_guest", "setup_attention", "booting", "starting"].includes(state.runtime);
   await api(awake ? "/api/vm/sleep" : "/api/vm/start", { method: "POST" });
   refreshRuntime();
 };
+$("rt-stop").onclick = async () => {
+  if (!confirm("Shut down macOS? Open Mac apps will close.")) return;
+  const r = await api("/api/vm/stop", { method: "POST" });
+  if (!r.ok) toast(r.error || "Couldn't shut down the runtime.", "bad");
+  refreshRuntime();
+};
+async function refreshAutoStart() {
+  try {
+    const r = await api("/api/settings/auto-start");
+    const b = $("auto-start-toggle"); b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
+  } catch { toast("Couldn't read startup settings.", "bad"); }
+}
+$("auto-start-toggle").onclick = async () => {
+  const b = $("auto-start-toggle"); const enabled = b.getAttribute("aria-pressed") !== "true";
+  b.disabled = true;
+  try {
+    const r = await api("/api/settings/auto-start", { method: "POST", body: enabled ? "on" : "off" });
+    if (!r.ok) toast("Couldn't change startup settings.", "bad");
+    await refreshAutoStart();
+  } catch { toast("Couldn't change startup settings.", "bad"); }
+  finally { b.disabled = false; }
+};
+async function refreshUsbDevices() {
+  const list = $("usb-devices");
+  list.textContent = "Looking for Apple USB devices…";
+  try {
+    const r = await api("/api/usb/devices");
+    if (!r.ok) { list.textContent = r.error || "USB support is unavailable."; return; }
+    list.replaceChildren();
+    if (!r.devices.length) { list.textContent = "No Apple USB devices found."; return; }
+    for (const d of r.devices) {
+      const row = document.createElement("div"); row.className = "row";
+      const name = document.createElement("span");
+      name.textContent = `Apple USB device · ${d.product.toString(16).padStart(4, "0")} · ${d.bus}:${d.address}`;
+      const button = document.createElement("button"); button.className = "btn";
+      button.textContent = d.attached ? "Disconnect" : "Connect";
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const result = await api(d.attached ? "/api/usb/detach" : "/api/usb/attach", {
+            method: "POST", body: `${d.bus} ${d.address} ${d.product}`
+          });
+          if (!result.ok) toast(result.error || "Couldn't change USB connection.", "bad");
+        } catch { toast("Couldn't change USB connection.", "bad"); }
+        await refreshUsbDevices();
+      };
+      row.append(name, button); list.appendChild(row);
+    }
+  } catch { list.textContent = "Couldn't list USB devices."; }
+}
+$("usb-refresh").onclick = refreshUsbDevices;
 $("open-shared").onclick = () => api("/api/fs/open", { method: "POST" });
 $("export-report").onclick = async () => {
   const r = await api("/api/diagnostics/export", { method: "POST" });
   toast(r.ok ? `Report saved to ${r.path}` : "Couldn't save the report.", r.ok ? "ok" : "bad");
+};
+$("show-runtime-password").onclick = () => {
+  const input = $("runtime-password");
+  if (input.type === "text") { input.value = ""; input.type = "password"; $("show-runtime-password").textContent = "Show"; return; }
+  if (!window.chrome?.webview) { $("password-message").textContent = "Open WSM Manager to view the runtime password."; return; }
+  window.chrome.webview.postMessage("runtime-password:get");
+};
+$("change-runtime-password").onclick = () => { $("password-change-form").hidden = !$("password-change-form").hidden; };
+$("save-runtime-password").onclick = () => {
+  const value = $("new-runtime-password").value;
+  const message = $("password-message");
+  if (value !== $("confirm-runtime-password").value) { message.textContent = "Passwords do not match."; return; }
+  if (value.length < 8 || value.length > 128 || !/^[\x20-\x7e]+$/.test(value)) {
+    message.textContent = "Use 8–128 standard printable characters."; return;
+  }
+  if (!window.chrome?.webview) { message.textContent = "Open WSM Manager to change the password."; return; }
+  $("save-runtime-password").disabled = true; message.textContent = "Changing password…";
+  window.chrome.webview.postMessage("runtime-password:set:" + value);
 };
 $("add-app").onclick = addApp;
 $("empty-add").onclick = addApp;
@@ -415,6 +527,8 @@ refreshRuntime();
 pollInstall();
 checkStorage();
 setInterval(refreshRuntime, 2500);
+// Pick up App Store registrations even if an automatic job starts and finishes between polls.
+setInterval(refreshApps, 10000);
 
 // Deep link: WsmManager.exe --settings opens straight to Settings.
 if (location.hash === "#settings") setSettings(true);

@@ -1,4 +1,5 @@
 #include "wsm/app_installer.hpp"
+#include "wsm/guest_app_path.hpp"
 #include "wsm/shell_integration.hpp"
 
 #include <windows.h>
@@ -119,21 +120,14 @@ uint64_t AppInstaller::start(const std::string& raw, bool open_after) {
 }
 
 uint64_t AppInstaller::start_builtin(const std::string& a, bool open_after) {
-    // Only plain paths of apps that ship with macOS; it ends up inside a quoted shell command.
-    bool ok = a.size() > 18 && a.compare(a.size() - 4, 4, ".app") == 0 && a.find("..") == std::string::npos &&
-              (a.rfind("/Applications/", 0) == 0 || a.rfind("/System/Applications/", 0) == 0);
-    for (char c : a)
-        // Inside a single-quoted shell argument: anything but a quote or a control character is
-        // literal there; App Store names use + & ( ) , too.
-        if (!(std::isalnum(static_cast<unsigned char>(c)) || std::strchr("/ .-_+&(),", c)) || c == 0) ok = false;
-    if (!ok || busy_.exchange(true)) return 0;
+    if (!is_guest_app_path(a) || busy_.exchange(true)) return 0;
     uint64_t job = next_job_.fetch_add(1);
     {
         std::lock_guard<std::mutex> lk(mu_);
         st_ = InstallStatus{};
         st_.job = job;
         st_.running = true;
-        st_.file = fs::path(a).filename().string();
+        st_.file = guest_app_name(a);
         st_.stage = "Getting ready";
         st_.opens = open_after;
     }
@@ -200,8 +194,12 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
     std::string install_cmd;
     if (builtin) {
         // Ships with macOS: nothing to copy, the script only reports it (path vetted in start_builtin).
-        set(45, "Adding " + fs::path(path).stem().string());
-        install_cmd = "zsh ~/Library/Caches/WSM/wsm-install.sh --builtin '" + path + "' ~/Library/Caches/WSM/icons";
+        set(45, "Adding " + guest_app_name(path));
+        const std::string command = "zsh ~/Library/Caches/WSM/wsm-install.sh --builtin " +
+                                    guest_shell_quote(path) + " ~/Library/Caches/WSM/icons";
+        // SSH is launched through the Windows ANSI API; encode UTF-8 commands so Unicode app
+        // names arrive unchanged and shell metacharacters remain inside the quoted argument.
+        install_cmd = "printf %s " + guest_command_base64(command) + " | base64 -D | zsh";
     } else {
     // 2. Copy in. A folder (.app on Windows) is packed first; it can't be copied as one file.
     set(20, "Copying " + fs::path(path).filename().string());
@@ -243,7 +241,8 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         });
     if (rc != 0 || found.empty()) {
         std::string why = last_error.empty() ? "the installer stopped unexpectedly" : last_error;
-        fail(std::string(builtin ? "Couldn't add " : "Couldn't install ") + fs::path(path).stem().string() + ": " + why + ".");
+        fail(std::string(builtin ? "Couldn't add " : "Couldn't install ") +
+             (builtin ? guest_app_name(path) : fs::path(path).stem().string()) + ": " + why + ".");
         return;
     }
 

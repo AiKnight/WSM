@@ -21,7 +21,12 @@ if [ -z "$D" ]; then
         D=$(diskutil info "$dev" | awk -F': *' '/Mount Point/ {print $2}')
     done
 fi
-[ -n "$D" ] && [ -d "$D/private/var" ] || { log "no Data volume"; exit 2; }
+[ -n "$D" ] && [ -d "$D/private/var" ] || {
+    log "no Data volume; mounted volumes and APFS layout follow"
+    ls -1 /Volumes 2>/dev/null || true
+    diskutil apfs list 2>/dev/null | grep -E 'APFS Container|APFS Volume Disk|Name:|Mount Point:' || true
+    exit 2
+}
 log "data volume: $D"
 
 DS="$D/private/var/db/dslocal/nodes/Default"

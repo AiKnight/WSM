@@ -13,13 +13,14 @@
 #   runtime\reims-ctl\qemu\current\   QEMU with reims-vgpu, x86-64 only, debug info stripped
 #   runtime\reims-ctl\prebuilt\       the GPU option ROM and macOS GPU kexts
 #   licenses\
-param([string]$Version = "0.2.0", [switch]$NoZip)
+param([string]$Version = "0.2.0", [switch]$NoZip, [string]$BinDir = "")
 
 $ErrorActionPreference = 'Stop'
 $root  = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $root "dist\WSM-$Version-win64"
 $zip   = Join-Path $root "dist\WSM-$Version-win64.zip"
 $strip = Join-Path $root "toolchains\msys64\clang64\bin\llvm-strip.exe"
+if (-not $BinDir) { $BinDir = Join-Path $root 'build\native\bin' }
 
 function Copy-Dir($from, $to, [string[]]$excludeFiles = @(), [string[]]$excludeDirs = @()) {
     New-Item -ItemType Directory -Force -Path $to | Out-Null
@@ -36,7 +37,7 @@ New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\ui", "$stage\lic
 
 # 1. WSM itself.
 foreach ($exe in 'wsm.exe', 'wsmd.exe', 'WsmManager.exe', 'wsmlaunch.exe') {
-    $p = Join-Path $root "build\native\bin\$exe"
+    $p = Join-Path $BinDir $exe
     if (-not (Test-Path $p)) { throw "missing $exe - build first (cmake --build build\native)" }
     Copy-Item $p "$stage\bin\" -Force
 }

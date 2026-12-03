@@ -73,7 +73,11 @@
               <div class="row-title" id="rt-version">macOS Tahoe</div>
               <div class="row-sub" id="rt-state">—</div>
             </div>
-            <button class="btn" id="rt-toggle">Sleep</button>
+            <div><button class="btn" id="rt-toggle">Sleep</button> <button class="btn" id="rt-stop">Shut down</button></div>
+          </div>
+          <div class="row">
+            <div><div class="row-title">Start with Windows</div><div class="row-sub">Start WSM and its runtime automatically when you sign in.</div></div>
+            <button class="btn" id="auto-start-toggle" type="button" aria-pressed="false">Off</button>
           </div>
           <div class="row">
             <div>
@@ -99,6 +103,38 @@
               <div class="meter" aria-hidden="true"><i id="rt-meter"></i></div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section class="group" id="macos-account-settings" hidden>
+        <h3>macOS account</h3>
+        <div class="group-card">
+          <div class="password-settings">
+            <div class="row-title">Runtime password</div>
+            <div class="row-sub">Use this password when a Mac app asks for authorization. The runtime must be running to change it.</div>
+            <div class="password-line">
+              <input id="runtime-password" type="password" readonly value="" placeholder="Hidden" autocomplete="off" aria-label="Current runtime password" />
+              <button class="btn" id="show-runtime-password" type="button">Show</button>
+              <button class="btn" id="change-runtime-password" type="button">Change</button>
+            </div>
+            <div id="password-change-form" class="password-form" hidden>
+              <label>New password<input id="new-runtime-password" type="password" autocomplete="new-password" maxlength="128" /></label>
+              <label>Confirm new password<input id="confirm-runtime-password" type="password" autocomplete="new-password" maxlength="128" /></label>
+              <div class="row-sub">Use 8–128 standard printable characters.</div>
+              <button class="btn" id="save-runtime-password" type="button">Save password</button>
+            </div>
+            <div class="row-sub" id="password-message" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="group">
+        <h3>Apple USB devices</h3>
+        <div class="group-card">
+          <div class="row"><div><div class="row-title">iPhone and iPad (experimental)</div>
+            <div class="row-sub">A compatible WinUSB driver may be required. Connected devices may be unavailable to Windows.</div></div>
+            <button class="btn" id="usb-refresh">Refresh</button></div>
+          <div id="usb-devices" aria-live="polite" class="row-sub"></div>
         </div>
       </section>
 

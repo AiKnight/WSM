@@ -5,6 +5,7 @@ add_library(wsm-appman STATIC
     src/provisioner.cpp
     src/runtime_host.cpp
     src/window_streamer.cpp
+    src/setup_assistant.cpp
     src/app_installer.cpp
     src/webdav_server.cpp
 )
@@ -39,7 +40,8 @@ target_link_libraries(wsmd PRIVATE
     ws2_32
 )
 
-add_executable(WsmManager WIN32 src/wsm_manager_launcher.cpp)
+add_executable(WsmManager WIN32 src/wsm_manager_launcher.cpp src/runtime_password.cpp)
+target_include_directories(WsmManager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(WsmManager PRIVATE
     "F:/WSM/third_party/webview2/build/native/include"
 )
@@ -50,6 +52,7 @@ target_link_libraries(WsmManager PRIVATE
     ole32
     ws2_32
     shell32
+    advapi32
 )
 
 # Target of every Mac app's Start menu / Desktop shortcut (GUI subsystem: no console flash).

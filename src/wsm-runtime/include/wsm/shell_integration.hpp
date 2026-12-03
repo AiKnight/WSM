@@ -17,7 +17,7 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
 // Registers HKCU\Software\Classes file associations for .dmg, .pkg, and .app
 // so double-clicking them in Windows Explorer invokes `wsm.exe open "%1"` (no admin required).
 // Removes the Start menu and Desktop shortcuts of an app.
-void remove_app_shortcuts(const std::string& app_name);
+void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id);
 
 bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err);
 

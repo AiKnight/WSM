@@ -39,6 +39,15 @@ std::wstring utf8_to_wide(const std::string& s) {
     return out;
 }
 
+std::string wide_to_utf8(const std::wstring& s) {
+    if (s.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
 bool set_hkcu_string(const std::string& subkey, const std::string& val_name, const std::string& data) {
     HKEY hKey = nullptr;
     if (RegCreateKeyExA(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
@@ -160,6 +169,32 @@ bool write_link(const std::filesystem::path& lnk, const std::string& app_name, c
     return SUCCEEDED(link.As(&persist)) && SUCCEEDED(persist->Save(lnk.wstring().c_str(), TRUE));
 }
 
+// Never overwrite or remove a Windows shortcut belonging to another application.
+bool is_our_link(const std::filesystem::path& lnk, const std::string& bundle_id) {
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return false;
+    Microsoft::WRL::ComPtr<IPersistFile> persist;
+    if (FAILED(link.As(&persist)) || FAILED(persist->Load(lnk.c_str(), STGM_READ))) return false;
+    wchar_t target[32768]{}, args[4096]{};
+    if (FAILED(link->GetPath(target, static_cast<int>(std::size(target)), nullptr, SLGP_RAWPATH)) ||
+        FAILED(link->GetArguments(args, static_cast<int>(std::size(args))))) return false;
+    const std::wstring expected_args = L"\"" + utf8_to_wide(bundle_id) + L"\"";
+    return _wcsicmp(target, launcher_exe_path().c_str()) == 0 && args == expected_args;
+}
+
+bool link_available(const std::filesystem::path& lnk, const std::string& bundle_id) {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(lnk, ec);
+    return !ec && (!exists || is_our_link(lnk, bundle_id));
+}
+
+std::wstring shortcut_name(const std::string& app_name, unsigned int variant) {
+    std::wstring name = safe_file_name(app_name);
+    if (variant == 1) name += L" (macOS)";
+    else if (variant > 1) name += L" (macOS " + std::to_wstring(variant) + L")";
+    return name + L".lnk";
+}
+
 template <typename F> void on_sta(F&& f) {
     // COM shell objects need an STA; wsmd's request thread may be MTA.
     std::thread t([&] {
@@ -172,31 +207,52 @@ template <typename F> void on_sta(F&& f) {
 
 } // namespace
 
+// Explicit directories also let automated tests check collision handling without touching a
+// person's actual Desktop or Start menu.
+bool create_app_shortcuts_in(const std::string& app_name, const std::string& bundle_id,
+                             const std::string& ico_path, const std::filesystem::path& programs,
+                             const std::filesystem::path& desktop, std::string& out_lnk_path) {
+    bool ok = false;
+    on_sta([&] {
+        if (programs.empty() || desktop.empty()) return;
+        for (unsigned int variant = 0; variant < 100; ++variant) {
+            const auto file = shortcut_name(app_name, variant);
+            const auto start = programs / file, desk = desktop / file;
+            if (!link_available(start, bundle_id) || !link_available(desk, bundle_id)) continue;
+            const bool start_ok = write_link(start, app_name, bundle_id, ico_path);
+            const bool desk_ok = write_link(desk, app_name, bundle_id, ico_path);
+            ok = start_ok && desk_ok;
+            if (start_ok) out_lnk_path = wide_to_utf8(start.wstring());
+            break;
+        }
+    });
+    return ok;
+}
+
 bool create_app_start_menu_shortcut(const std::string& app_name,
                                     const std::string& bundle_id,
                                     const std::string& ico_path,
                                     std::string& out_lnk_path) {
     // Installed Mac apps appear exactly like Windows apps: their own entry at the top level of the
     // Start menu and an icon on the Desktop, both with the app's real icon.
-    bool ok = false;
-    on_sta([&] {
-        std::wstring file = safe_file_name(app_name) + L".lnk";
-        auto start = known_folder(FOLDERID_Programs) / file;
-        auto desk = known_folder(FOLDERID_Desktop) / file;
-        ok = write_link(start, app_name, bundle_id, ico_path);
-        write_link(desk, app_name, bundle_id, ico_path);
-        out_lnk_path = start.string();
-    });
+    const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);
+    bool ok = create_app_shortcuts_in(app_name, bundle_id, ico_path, programs, desktop, out_lnk_path);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return ok;
 }
 
-void remove_app_shortcuts(const std::string& app_name) {
-    std::wstring file = safe_file_name(app_name) + L".lnk";
-    std::error_code ec;
-    std::filesystem::remove(known_folder(FOLDERID_Programs) / file, ec);
-    std::filesystem::remove(known_folder(FOLDERID_Desktop) / file, ec);
-    std::filesystem::remove(known_folder(FOLDERID_Programs) / L"WSM Apps" / file, ec);  // pre-0.2 location
+void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id) {
+    on_sta([&] {
+        const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);
+        if (programs.empty() || desktop.empty()) return;
+        for (unsigned int variant = 0; variant < 100; ++variant) {
+            const auto file = shortcut_name(app_name, variant);
+            for (const auto& p : {programs / file, desktop / file, programs / L"WSM Apps" / file}) {
+                std::error_code ec;
+                if (std::filesystem::exists(p, ec) && !ec && is_our_link(p, bundle_id)) std::filesystem::remove(p, ec);
+            }
+        }
+    });
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
