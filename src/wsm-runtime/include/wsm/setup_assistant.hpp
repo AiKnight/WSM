@@ -13,4 +13,13 @@ inline bool setup_action_clickable(SetupAssistantStep step) {
 inline bool welcome_restart_due(bool new_install, bool already_attempted, int stable_seconds) {
     return new_install && !already_attempted && stable_seconds >= 120;
 }
+// Recover a first sign-in stall when WSM's SSH account and passwordless sudo already work
+// (meaning offline setup succeeded), but macOS has not reached a signed-in Finder desktop
+// and no recognised clickable Setup Assistant prompt has made progress for 180 s (or
+// WelcomePending has been stable for 120 s). Strictly bounded to one graceful restart on a new install.
+inline bool first_sign_in_restart_due(bool new_install, bool already_attempted,
+                                      int welcome_pending_seconds, int ssh_stalled_seconds) {
+    return welcome_restart_due(new_install, already_attempted, welcome_pending_seconds) ||
+           (new_install && !already_attempted && ssh_stalled_seconds >= 180);
+}
 }

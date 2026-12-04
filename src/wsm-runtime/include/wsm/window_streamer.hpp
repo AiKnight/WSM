@@ -68,6 +68,8 @@ public:
     void kick();
 
     bool watching() const noexcept { return watching_.load(); }
+    bool desktop_ready() const noexcept { return watching_ && setup_detection_known_ && !setup_active_; }
+    bool launching() const { std::lock_guard<std::mutex> lock(mu_); return !pending_launches_.empty(); }
     bool setup_active() const noexcept { return setup_active_.load(); }
     bool setup_needs_attention() const noexcept { return setup_needs_attention_.load(); }
     // Monotonic ms (steady_clock) of the last command, copy or input sent to the runtime.
@@ -107,8 +109,9 @@ private:
     void apply_window_list(const std::string& line);
     void sync_host_window(GuestWin& g);
     bool lookup(uint64_t host_id, GuestWin& out) const;
-    void queue_events(const std::string& events_json);
-    void queue_abs(int gx, int gy);
+    bool focus_guest_window(const GuestWin& window, bool pointer_click = false, int x = 0, int y = 0);
+    void queue_events(const std::string& events_json, bool urgent = true);
+    void queue_abs(int gx, int gy, bool urgent = true);
     std::string ssh_base() const;
     int scp(const std::string& from, const std::string& to, uint32_t timeout_ms) const;
 
@@ -135,6 +138,7 @@ private:
 
     mutable std::mutex mu_;
     std::map<uint32_t, GuestWin> wins_;
+    std::map<std::string, int64_t> pending_launches_;
     std::map<uint32_t, std::pair<int, int>> pid_offset_;  // host = runtime + offset
     std::map<uint32_t, int64_t> pid_empty_since_;         // app lost its last window at
     std::atomic<bool> kick_watch_{false};
@@ -163,6 +167,8 @@ private:
     void* sh_out_ = nullptr;
     std::atomic<int64_t> last_raise_ms_{0};
     std::atomic<uint32_t> last_raise_pid_{0};
+    std::atomic<uint32_t> suppressed_buttons_{0};
+    float wheel_remainder_ = 0; // host UI thread; retain precise touchpad deltas
     int screen_w_ = 1920, screen_h_ = 1080;               // runtime screen, points
 
     struct Frame { int w = 0, h = 0; std::vector<uint8_t> px; };

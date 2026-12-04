@@ -1,5 +1,6 @@
 #pragma once
 #include "wsm/guest_app_path.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -31,9 +32,17 @@ inline std::string recovery_script_transfer(const std::string& script, const std
         "v=$((v^((l&255)<<24)));\n"
         "for ((i=0;i<8;i++)); do v=$((((v<<1)^((v&2147483648)?79764919:0))&4294967295)); done;\n"
         "l=$((l>>8)); done; printf '%u %u' \"$((~v&4294967295))\" \"$n\";\n"
-        "};\n: > " + destination + " &&\n";
-    for (size_t i = 0; i < script.size(); i += 128)
-        command += "printf %s " + guest_shell_quote(script.substr(i, 128)) + " >> " + destination + " &&\n";
+        "};\n{\n";
+    // Open the destination once instead of typing its path for every chunk.
+    // Bound the escaped line length as well as the original payload length.
+    for (size_t i = 0; i < script.size();) {
+        size_t count = std::min<size_t>(320, script.size() - i);
+        auto quoted = guest_shell_quote(script.substr(i, count));
+        while (quoted.size() > 384) quoted = guest_shell_quote(script.substr(i, --count));
+        command += "printf %s " + quoted + " &&\n";
+        i += count;
+    }
+    command += ":\n} > " + destination + " &&\n";
     command += "set -- $(wsm_crc < " + destination + ") &&\n";
     command += "[ \"$1:$2\" = \"" + std::to_string(recovery_script_cksum(script)) + ":" + std::to_string(script.size()) + "\" ] || "
                "{ echo 'Recovery script transfer verification failed; no installer commands were executed.' >&2; false; }";

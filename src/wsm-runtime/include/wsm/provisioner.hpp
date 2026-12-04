@@ -76,13 +76,15 @@ private:
         std::string path_;
     };
     bool ssh_ok(uint32_t timeout_ms, bool require_desktop = true) const;
+    bool ssh_signin_status(uint32_t timeout_ms, std::string& summary) const;
     bool request_guest_restart() const;
     bool wait_for_first_sign_in();
-    bool click_blue_button();       // Apple's first-run "Get Started"/"Continue", if on screen
+    bool click_blue_button(int* clicked_step = nullptr); // Apple's first-run "Get Started"/"Continue", if on screen
 
     // helpers
     int reims(const std::string& args, std::string* out = nullptr) const;
     bool vm_running() const;
+    bool recover_paused_setup_vm();
     bool screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const;
     double screen_fraction_nonblack() const;
     bool open_recovery_terminal();
@@ -95,6 +97,7 @@ private:
     std::string root_, vm_dir_, reims_ctl_, qemu_img_, share_dir_;
     std::string vm_ = "wsm-default";
     int ssh_port_ = 2222;
+    int setup_crash_restarts_ = 0;
     mutable std::mutex mu_;
     mutable ProvSnapshot snap_;
     std::atomic<bool> running_{false};

@@ -7,7 +7,7 @@
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
 # keychain/security, WindowServer/Dock/Finder (the session), wallpaper (WSM's flat backdrop).
-VERSION=8
+VERSION=10
 STAMP=/Library/WSM/trim-version
 U=$(id -u)
 # Keep the Dock out of captured application pixels, including runtimes already trimmed.
@@ -92,11 +92,27 @@ for j in $system_jobs; do
   sudo launchctl bootout system/$j 2>/dev/null
 done
 
-# Spotlight: stop indexing every volume (mds stays for apps that query metadata).
+# Spotlight: stop indexing every volume (mds stays enabled for apps and UserAccountUpdater;
+# re-enable it for runtimes provisioned before this fix had mds disabled).
+sudo launchctl enable system/com.apple.mds 2>/dev/null
 sudo mdutil -a -i off >/dev/null 2>&1
+# Ensure loginwindow never re-runs UserAccountUpdater on future boots if an earlier build killed it.
+VER=$(defaults read /System/Library/CoreServices/SystemVersion ProductVersion 2>/dev/null)
+BLD=$(defaults read /System/Library/CoreServices/SystemVersion ProductBuildVersion 2>/dev/null)
+if [[ -n "$VER" && -n "$BLD" ]]; then
+    defaults write com.apple.loginwindow BuildVersionStampAsString -string "$BLD"
+    defaults write com.apple.loginwindow SystemVersionStampAsString -string "$VER"
+    defaults write com.apple.loginwindow lastUpdatedBuildVersion -string "$BLD"
+    defaults write com.apple.loginwindow lastUpdatedSystemVersion -string "$VER"
+    defaults write com.apple.UserAccountUpdater lastUpdatedBuildVersion -string "$BLD"
+    defaults write com.apple.UserAccountUpdater lastUpdatedSystemVersion -string "$VER"
+fi
 # No automatic update checks or downloads, no Time Machine prompts.
 sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false
 sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
 sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
 sudo defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisksForBackup -bool true 2>/dev/null
 # Interface work nobody sees: no animations, no transparency, no sleep of the display.
@@ -135,7 +151,7 @@ defaults write com.apple.loginwindow TALLogoutSavesState -bool false
 defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false
 find ~/Library/Preferences/ByHost -name "com.apple.loginwindow.*.plist" -delete 2>/dev/null
 pkill -x Tips 2>/dev/null
-killall Dock Finder NotificationCenter WindowManager tipsd chronod 2>/dev/null
+killall Dock Finder NotificationCenter WindowManager tipsd chronod Spotlight corespotlightd spotlightknowledged duetexpertd siriinferenced SoftwareUpdateNotificationManager photoanalysisd mediaanalysisd knowledge-agent suggestd triald SafariBookmarksSyncAgent 2>/dev/null
 
 # Make the override database reach the disk before anything can power the runtime off.
 sync; sleep 1; sync

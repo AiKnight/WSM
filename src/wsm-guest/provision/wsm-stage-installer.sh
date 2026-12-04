@@ -19,6 +19,20 @@ complete() {
         [ "$(stat -f %z "$app/Contents/SharedSupport/SharedSupport.dmg")" = "$size" ]
 }
 find_app
+# Older builds can leave Apple's copy running after PackageKit has returned an
+# error. Wait for that exact source/destination before inspecting or reusing it;
+# never start a second writer or kill unrelated package work.
+if [ -n "$app" ]; then
+    legacy_copy="/bin/cp -fc $package ${target}Applications/${app##*/}/Contents/SharedSupport/SharedSupport.dmg"
+    direct_copy="/bin/cp -fc $package $app/Contents/SharedSupport/SharedSupport.dmg"
+    waited=0
+    while ps -axww -o command= | grep -Fqx -e "$legacy_copy" -e "$direct_copy"; do
+        [ "$waited" -lt 7200 ] || { echo 'The earlier installer copy is still running; its data is preserved' >&2; exit 1; }
+        [ "$waited" -ne 0 ] || echo 'Waiting for the previous Apple installer copy; keeping its progress'
+        sleep 5
+        waited=$((waited+5))
+    done
+fi
 if [ ! -e "$marker" ] && complete; then echo 'Verified existing installer; reusing it'; exit 0; fi
 mkdir -p "$target/Applications"
 touch "$marker"
@@ -39,7 +53,25 @@ else
     ln -s "$target/Applications" "$link"
     created=1
 fi
-CM_BUILD=CM_BUILD installer -pkg "$package" -target "$target"
+# Apple's postinstall uses cp -fc to place the package in SharedSupport. Copying
+# directly from Recovery's other volume can exceed PackageKit's script deadline,
+# which reports failure while its orphaned copy continues. Stage on the target
+# APFS volume first, outside PackageKit, so postinstall can use a fast APFS clone.
+local_package="$target/.wsm-InstallAssistant.pkg"
+if [ ! -f "$local_package" ] || [ "$(stat -f %z "$local_package")" != "$size" ]; then
+    temporary="$local_package.wsm-part"
+    if complete; then
+        # Preserve a completed copy from an earlier PackageKit timeout.
+        cp -c "$app/Contents/SharedSupport/SharedSupport.dmg" "$temporary"
+    else
+        echo 'Preparing a local installer copy before running the Apple package'
+        cp "$package" "$temporary"
+    fi
+    [ "$(stat -f %z "$temporary")" = "$size" ] || { echo 'Local installer copy is incomplete' >&2; exit 1; }
+    mv -f "$temporary" "$local_package"
+    temporary=
+fi
+CM_BUILD=CM_BUILD installer -pkg "$local_package" -target "$target"
 find_app
 [ -n "$app" ] || { echo 'The package did not create a usable Install macOS app' >&2; exit 1; }
 if ! complete; then
@@ -54,4 +86,5 @@ fi
 chmod -R 755 "$app"
 complete || { echo 'Staged installer verification failed' >&2; exit 1; }
 rm -f "$marker"
+rm -f "$local_package"
 echo 'Installer app and full SharedSupport image verified'

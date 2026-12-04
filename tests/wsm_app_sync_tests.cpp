@@ -10,6 +10,14 @@
 #include "wsm/reims_registry.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/ssh_tools.hpp"
+#include "wsm/process_identity.hpp"
+#include "wsm/vm_health.hpp"
+#include "wsm/runtime_idle.hpp"
+#include "wsm/runtime_desktop.hpp"
+#include "wsm/window_pixels.hpp"
+#include "wsm/input_batches.hpp"
+#include "wsm/window_focus.hpp"
 #include <windows.h>
 #include <cstdlib>
 #include <filesystem>
@@ -37,6 +45,62 @@ int fake_guest(const std::string&, const std::string& script) {
 
 int main() {
     using namespace wsm::runtime;
+    const FocusBounds focus_target{100,100,500,400,0};
+    CHECK(!guest_point_covered(200,108,0,{{400,200,500,400,1}}));
+    CHECK(guest_point_covered(200,108,0,{{100,100,500,400,1}}));
+    CHECK((visible_title_point(focus_target, {}, 1920,1080) == std::pair<int,int>{350,108}));
+    CHECK(!visible_title_point(focus_target, {{0,0,1920,1080,1}},1920,1080));
+    const auto exposed = visible_title_point(focus_target, {{300,100,200,400,1}},1920,1080);
+    CHECK(exposed && !guest_point_covered(exposed->first, exposed->second,0,{{300,100,200,400,1}}));
+    CHECK(gui_open_command("com.apple.Safari").find("asuser") != std::string::npos);
+    CHECK(gui_open_command("/Applications/Alice's App.app").find("'\\''") != std::string::npos);
+    const auto clicks = synchronized_input_batches({"Mold-position", "Mclick-position", "Eleft-down", "Eleft-up", "Eright-down", "Eright-up"});
+    CHECK(clicks.size() == 4 && clicks[0] == "click-position,left-down");
+    CHECK(clicks[1] == "left-up" && clicks[2] == "right-down" && clicks[3] == "right-up");
+    CHECK(synchronized_input_batches({"Mfirst", "Mlast"}) == std::vector<std::string>{"last"});
+    CHECK(input_key_code("{\"key\":{\"type\":\"qcode\",\"data\":\"a\"}}") == "a");
+    CHECK(input_key_code("{\"type\":\"btn\"}").empty());
+    CHECK(is_guest_app_path("/System/Library/CoreServices/Finder.app"));
+    CHECK(!is_guest_app_path("/System/Library/CoreServices/../Other.app"));
+    InputCadence cadence;
+    const std::string key_a = "{\"key\":{\"type\":\"qcode\",\"data\":\"a\"}}";
+    CHECK(cadence.wait_ms(key_a, 100) == 0);
+    cadence.delivered(key_a, 100);
+    CHECK(cadence.wait_ms(key_a, 102) == 8);
+    CHECK(cadence.wait_ms(key_a, 110) == 0);
+    CHECK(cadence.wait_ms(key_a, 300) == 0); // normal typing never sleeps
+    CHECK(cadence.wait_ms("{\"type\":\"abs\"}", 102) == 0);
+    CHECK(cadence.wait_ms("{\"down\":true}", 102) == 0); // pointer independent of keyboard
+    CHECK(released_input_events({"a"}).find("\"down\":true") == std::string::npos);
+    CHECK(released_input_events({"a"}).find("\"data\":\"a\"") != std::string::npos);
+    std::vector<uint8_t> corner_pixels(80 * 60 * 4, 255);
+    round_window_pixels(corner_pixels.data(), 80, 60, 24);
+    CHECK(corner_pixels[3] == 0 && corner_pixels[(80 * 60 - 1) * 4 + 3] == 0);
+    CHECK(corner_pixels[(30 * 80 + 40) * 4 + 3] == 255);
+    std::vector<uint8_t> dark_pixels(80 * 60 * 4, 0);
+    for (size_t i = 3; i < dark_pixels.size(); i += 4) dark_pixels[i] = 255;
+    round_window_pixels(dark_pixels.data(), 80, 60, 24);
+    CHECK(dark_pixels[(24 * 80 + 24) * 4 + 3] == 255);
+    for (size_t i = 0; i < corner_pixels.size(); i += 4) CHECK(corner_pixels[i] <= corner_pixels[i+3]);
+    CHECK(desktop_elapsed_seconds(" 03:01\n") == 181);
+    CHECK(desktop_elapsed_seconds("01:02:03") == 3723);
+    CHECK(desktop_elapsed_seconds("2-00:00:01") == 172801);
+    CHECK(desktop_elapsed_seconds("bad") == -1);
+    CHECK(desktop_elapsed_seconds("00:99") == -1);
+    CHECK(!account_recovery_due(29)); CHECK(account_recovery_due(30));
+    CHECK(!window_watcher_timed_out(119999, false)); CHECK(window_watcher_timed_out(120000, false));
+    CHECK(!window_watcher_timed_out(14999, true)); CHECK(window_watcher_timed_out(15000, true));
+    CHECK(!runtime_idle_ready(true, false, 0, false, 900000)); // SSH/old session alone is not an idle desktop.
+    CHECK(!runtime_idle_ready(false, true, 0, false, 900000));
+    CHECK(!runtime_idle_ready(true, true, 1, false, 900000));
+    CHECK(!runtime_idle_ready(true, true, 0, true, 900000));
+    CHECK(!runtime_idle_ready(true, true, 0, false, 180000));
+    CHECK(runtime_idle_ready(true, true, 0, false, 180001));
+    CHECK(!compact_requested("after setup\n"));
+    CHECK(compact_requested("asked\n"));
+    CHECK(!maintenance_can_shutdown(3, 4, true, 0, false)); // A launch during maintenance cancels shutdown.
+    CHECK(!maintenance_can_shutdown(3, 3, false, 0, false));
+    CHECK(maintenance_can_shutdown(3, 3, true, 0, false));
     const std::string legacy_launch = "19:16:10 guest$ A=/Applications/Install.app; \"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"\n";
     CHECK(legacy_install_needs_resume(legacy_launch + "22:20:23 [booting] Starting the macOS installer\n22:22:18 [failed] WSM couldn't take control of the macOS installer.\n"));
     CHECK(!legacy_install_needs_resume("[booting] Starting the macOS installer\n"));
@@ -46,11 +110,18 @@ int main() {
     CHECK(recovery_script_cksum("123456789") == 930766865u);
     CHECK(recovery_script_cksum("") == 4294967295u);
     const auto transfer = recovery_script_transfer(std::string(6000, 'x'), "/tmp/test-script.sh");
+    CHECK(transfer.size() < 7500);
     size_t line_start = 0;
     while (line_start < transfer.size()) {
         const auto end = transfer.find('\n', line_start);
         CHECK((end == std::string::npos ? transfer.size() : end) - line_start < 512);
         line_start = end == std::string::npos ? transfer.size() : end + 1;
+    }
+    const auto quotes = recovery_script_transfer(std::string(1000, '\''), "/tmp/test-script.sh");
+    for (size_t start = 0; start < quotes.size();) {
+        const auto end = quotes.find('\n', start);
+        CHECK((end == std::string::npos ? quotes.size() : end) - start < 512);
+        start = end == std::string::npos ? quotes.size() : end + 1;
     }
     CHECK(!setup_action_clickable(SetupAssistantStep::WelcomePending));
     CHECK(!setup_action_clickable(SetupAssistantStep::Unknown));
@@ -59,6 +130,11 @@ int main() {
     CHECK(welcome_restart_due(true, false, 120));
     CHECK(!welcome_restart_due(false, false, 1200));
     CHECK(!welcome_restart_due(true, true, 1200));
+    CHECK(!first_sign_in_restart_due(true, false, 119, 179));
+    CHECK(first_sign_in_restart_due(true, false, 120, 0));
+    CHECK(first_sign_in_restart_due(true, false, 0, 180));
+    CHECK(!first_sign_in_restart_due(false, false, 1200, 1200));
+    CHECK(!first_sign_in_restart_due(true, true, 1200, 1200));
     CHECK(setup_memory_mib(8077) == 4096);
     CHECK(qemu_extra_arg("dir=C:/Users/Alice Smith/payload") == "'dir=C:/Users/Alice Smith/payload'");
     CHECK(qemu_extra_arg("O'Neil") == "'O'\\''Neil'");
@@ -99,6 +175,7 @@ int main() {
         {"welcome.ppm", SetupAssistantStep::Welcome, 480, 481},
         {"welcome_tahoe.ppm", SetupAssistantStep::Welcome, 480, 477},
         {"welcome_pending.ppm", SetupAssistantStep::WelcomePending, 0, 0},
+        {"welcome_pending_tahoe.ppm", SetupAssistantStep::WelcomePending, 0, 0},
         {"normal_app.ppm", SetupAssistantStep::Unknown, 0, 0},
     };
     for (const auto& s : screens) {
@@ -188,6 +265,12 @@ int main() {
         // 1920x1080 templates (Country 25G342, AppleAccount, AccountMenu popup, FileVault) on 1744x984 & 2560x1440.
         const auto country_on_1744 = project_centered(load_screen("country_25g342.ppm"), 1920, 1080, 1744, 984);
         CHECK(recognize_setup_assistant(country_on_1744.data(), 1744, 984).step == SetupAssistantStep::Country);
+        // Unfocused Country screen on 1712x964 where the first list row turns grey (#D4D4D4) instead of blue.
+        auto country_unfocused_160 = load_screen("country_25g342.ppm");
+        for (int y = 36; y < 40; ++y) for (int x = 58; x < 102; ++x)
+            for (int c = 0; c < 3; ++c) country_unfocused_160[(y * 160 + x) * 3 + c] = 212;
+        const auto country_unfocused_1712 = project_centered(country_unfocused_160, 1920, 1080, 1712, 964);
+        CHECK(recognize_setup_assistant(country_unfocused_1712.data(), 1712, 964).step == SetupAssistantStep::Country);
         const auto apple_on_1744 = project_centered(load_screen("apple_account.ppm"), 1920, 1080, 1744, 984);
         CHECK(recognize_setup_assistant(apple_on_1744.data(), 1744, 984).step == SetupAssistantStep::AppleAccount);
         const auto popup_on_1744 = project_centered(parent, 1920, 1080, 1744, 984);
@@ -206,6 +289,11 @@ int main() {
         CHECK(recognize_setup_assistant(analytics_on_1280.data(), 1280, 800).step == SetupAssistantStep::Analytics);
         const auto welcome_tahoe_on_1080 = project_centered(load_screen("welcome_tahoe.ppm"), 1808, 1020, 1920, 1080);
         CHECK(recognize_setup_assistant(welcome_tahoe_on_1080.data(), 1920, 1080).step == SetupAssistantStep::Welcome);
+        // Lake Tahoe backdrop with a blank white pill (no "Get Started" text) must never trigger Welcome.
+        auto tahoe_blank_pill = project_centered(load_screen("welcome_pending_tahoe.ppm"), 1712, 964, 1712, 964);
+        for (int y = 829; y < 863; ++y) for (int x = 804; x < 908; ++x)
+            for (int c = 0; c < 3; ++c) tahoe_blank_pill[(static_cast<size_t>(y) * 1712 + x) * 3 + c] = 250;
+        CHECK(recognize_setup_assistant(tahoe_blank_pill.data(), 1712, 964).step != SetupAssistantStep::Welcome);
         const auto age_tahoe_on_1080 = project_centered(load_screen("age_range_tahoe.ppm"), 1808, 1020, 1920, 1080);
         const auto age_tahoe_action = recognize_setup_assistant(age_tahoe_on_1080.data(), 1920, 1080);
         CHECK(age_tahoe_action.step == SetupAssistantStep::AgeRange);
@@ -257,6 +345,28 @@ int main() {
 
     const fs::path root = fs::temp_directory_path() / ("wsm-app-sync-test-" + std::to_string(GetCurrentProcessId()));
     CHECK(!fs::exists(root));
+    const auto standalone_ssh = root / "Standalone OpenSSH";
+    fs::create_directories(standalone_ssh);
+    for (auto name : {"ssh.exe", "scp.exe", "ssh-keygen.exe"}) { std::ofstream(standalone_ssh / name) << "test fixture"; }
+    CHECK(find_ssh_tool("ssh", {root / "missing", standalone_ssh}) == fs::absolute(standalone_ssh / "ssh.exe"));
+    CHECK(find_ssh_tool("scp", {standalone_ssh}) == fs::absolute(standalone_ssh / "scp.exe"));
+    CHECK(find_ssh_tool("ssh-keygen", {standalone_ssh}) == fs::absolute(standalone_ssh / "ssh-keygen.exe"));
+    CHECK(find_ssh_tool("../ssh", {standalone_ssh}).empty());
+    CHECK(find_ssh_tool("ssh", {root / "missing"}).empty());
+    wchar_t own_executable[32768]{};
+    CHECK(GetModuleFileNameW(nullptr, own_executable, 32768) != 0);
+    CHECK(process_runs_executable(GetCurrentProcessId(), own_executable));
+    CHECK(!process_runs_executable(GetCurrentProcessId(), standalone_ssh / "ssh.exe"));
+    CHECK(!process_runs_executable(0, own_executable));
+    CHECK(qmp_status_name("{\"return\":{\"status\": \"paused\",\"running\":false}}") == "paused");
+    CHECK(qmp_status_name("{\"return\":{\"status\":\"running\"}}") == "running");
+    CHECK(qmp_status_name("{\"error\":{}}").empty());
+    CHECK(unexpected_setup_stop("paused"));
+    CHECK(unexpected_setup_stop("guest-panicked"));
+    CHECK(!unexpected_setup_stop("running"));
+    CHECK(!unexpected_setup_stop("shutdown"));
+    for (auto name : {"ssh.exe", "scp.exe", "ssh-keygen.exe"}) fs::remove(standalone_ssh / name);
+    fs::remove(standalone_ssh);
     fs::create_directories(root / "runtime" / "config" / "guest");
     CHECK(!wsm::core::QmpUnixClient((root / "missing-qmp.sock").string()).type_ascii_text("test"));
     const auto ssh_key = root / "runtime" / "config" / "guest" / "id_ed25519";

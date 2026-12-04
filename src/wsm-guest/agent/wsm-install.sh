@@ -90,7 +90,7 @@ handle_file() {
 if [[ "$f" == --builtin ]]; then
     # An app that ships with macOS (Safari, TextEdit, …): nothing to copy, just report it.
     a="$2"; icons="${3:-$HOME/Library/Caches/WSM/icons}"; mkdir -p "$icons"
-    [[ "$a" == /Applications/*.app || "$a" == /System/Applications/*.app || "$a" == /System/Applications/Utilities/*.app ]] \
+    [[ "$a" == /Applications/*.app || "$a" == /System/Applications/*.app || "$a" == /System/Applications/Utilities/*.app || "$a" == /System/Library/CoreServices/Finder.app ]] \
         || fail "that isn't a built-in Mac app"
     [[ -d "$a" ]] || fail "${a:t:r} isn't part of this macOS"
     installed+=("$a")

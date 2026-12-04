@@ -133,7 +133,9 @@ for svc in com.apple.photoanalysisd com.apple.mediaanalysisd com.apple.photolibr
            com.apple.intelligenceplatformd com.apple.generativeexperiencesd com.apple.spotlightknowledged; do
     defaults write "$D/private/var/db/com.apple.xpc.launchd/disabled.$UID_.plist" "$svc" -bool true
 done
-for svc in com.apple.backupd-helper com.apple.backupd com.apple.mds com.apple.metadata.mds.spindump \
+# Keep com.apple.mds enabled (as wsm-trim.sh does): disabling mds before first login deadlocks
+# SettingsUAUPlugin/IndexSettings inside UserAccountUpdater and blocks Finder from starting.
+for svc in com.apple.backupd-helper com.apple.backupd com.apple.metadata.mds.spindump \
            com.apple.softwareupdated com.apple.mobile.softwareupdated com.apple.analyticsd \
            com.apple.ReportCrash.Root com.apple.diagnosticd.osactivity; do
     defaults write "$OVR" "$svc" -bool true
@@ -153,6 +155,16 @@ defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceMotion -
 defaults write "$H/Library/Preferences/com.apple.universalaccess" reduceTransparency -bool true
 defaults write "$H/Library/Preferences/NSGlobalDomain" NSAutomaticWindowAnimationsEnabled -bool false
 defaults write "$H/Library/Preferences/com.apple.loginwindow" TALLogoutSavesState -bool false
+# Record the current macOS build/version for UserAccountUpdater so loginwindow launches Dock and
+# Finder directly instead of stalling on first-login UserAccountUpdater/IndexSettings plugins.
+if [ -n "$VER" ] && [ -n "$BLD" ]; then
+    defaults write "$H/Library/Preferences/com.apple.loginwindow" BuildVersionStampAsString -string "$BLD"
+    defaults write "$H/Library/Preferences/com.apple.loginwindow" SystemVersionStampAsString -string "$VER"
+    defaults write "$H/Library/Preferences/com.apple.loginwindow" lastUpdatedBuildVersion -string "$BLD"
+    defaults write "$H/Library/Preferences/com.apple.loginwindow" lastUpdatedSystemVersion -string "$VER"
+    defaults write "$H/Library/Preferences/com.apple.UserAccountUpdater" lastUpdatedBuildVersion -string "$BLD"
+    defaults write "$H/Library/Preferences/com.apple.UserAccountUpdater" lastUpdatedSystemVersion -string "$VER"
+fi
 touch "$H/.hushlogin"
 # Spotlight indexing off for the system volume (index lives on Data).
 touch "$D/.metadata_never_index" 2>/dev/null || true

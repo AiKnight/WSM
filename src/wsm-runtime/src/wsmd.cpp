@@ -1,3 +1,6 @@
+#include "wsm/child_processes.hpp"
+#include "wsm/tray_icon.hpp"
+#include "wsm/process_identity.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/vm_manager.hpp"
 #include "wsm/paths.hpp"
@@ -17,6 +20,7 @@
 #include "wsm/reims_registry.hpp"
 #include "wsm/usb_passthrough.hpp"
 #include "wsm/runtime_storage.hpp"
+#include "wsm/runtime_idle.hpp"
 #include <shobjidl.h>
 
 #include <winsock2.h>
@@ -218,7 +222,7 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     };
     std::ostringstream r;
     r << "WSM diagnostic report\n\n";
-    r << "Daemon build: 0.2.3 / recovery-transfer-v3-builtin / centered-setup-matcher (" << __DATE__ << " " << __TIME__ << ")\n";
+    r << "Daemon build: 0.2.4 / desktop-recovery / paced-input / system-apps (" << __DATE__ << " " << __TIME__ << ")\n";
     MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
     r << "Host RAM: " << (ms.ullTotalPhys >> 20) << " MiB total, " << (ms.ullAvailPhys >> 20) << " MiB free\n";
     r << "Host commit: " << (ms.ullAvailPageFile >> 20) << " MiB available, " << (ms.ullTotalPageFile >> 20) << " MiB limit\n";
@@ -369,7 +373,7 @@ struct ProvisionState {
         PROCESS_INFORMATION pi{};
 
         std::string mutable_cmd = cmdline;
-        BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
+        BOOL ok = wsm::runtime::create_owned_process_a(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
                                  CREATE_NO_WINDOW, nullptr, (wsm::core::resolve_wsm_root() + "\\runtime").c_str(), &si, &pi);
         CloseHandle(hWrite);
         if (!ok) {
@@ -527,6 +531,7 @@ std::pair<int, int> runtime_size() {
 
 int main() {
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    if (!wsm::runtime::initialize_child_processes()) return 1;
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -671,6 +676,7 @@ int main() {
     }
 
     std::atomic<bool> app_scan_busy{false};
+    std::atomic<uint64_t> foreground_requests{0};
 
     // Keeps the runtime warm, like a phone keeps apps in memory: boot it in the background once
     // (so the first app opens in seconds, not minutes), and pause it (vCPUs stopped, no CPU use)
@@ -683,11 +689,9 @@ int main() {
             std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json"))
             runtime.ensure_running(e);
         int64_t idle_since = 0;
-        bool reached = false;
         for (;;) {
             Sleep(5000);
             auto st = runtime.status().state;
-            reached |= streamer.watching();
             {
                 // A runtime trying the virtio disk profile: keep it once macOS is up on it, or put
                 // SATA back if it isn't up after 12 minutes (a hard disk boot can take 5).
@@ -704,8 +708,12 @@ int main() {
             int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
             // Idle = no app window, no install or setup, nothing sent to the runtime for a while
             // (a launch or install step in flight counts as activity). A file switches it off.
-            bool idle = st == wsm::runtime::RtState::Running && reached && streamer.window_count() == 0 &&
-                        !installer.busy() && !streamer.setup_active() && !app_scan_busy.load() && now - streamer.last_activity_ms() > 3 * 60 * 1000 &&
+            bool idle = wsm::runtime::runtime_idle_ready(st == wsm::runtime::RtState::Running,
+                        streamer.desktop_ready(), streamer.window_count(),
+                        installer.busy() || provisioner.busy() || app_scan_busy.load() || streamer.launching(),
+                        now - streamer.last_activity_ms()) &&
+                        std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json") &&
+                        !std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running") &&
                         !std::filesystem::exists(wsm_root + "\\runtime\\config\\no-autopause") &&
                         ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
             if (!idle) { idle_since = 0; continue; }
@@ -713,13 +721,15 @@ int main() {
             if (now - idle_since > 3 * 60 * 1000) {
                 idle_since = 0;
                 const std::string pending = wsm_root + "\\runtime\\config\\compact-pending";
+                const bool requested = wsm::runtime::compact_requested(read_file_text(pending));
                 static int compact_tries = 0;
-                if (std::filesystem::exists(pending) && ++compact_tries > 3) {
+                if (requested && ++compact_tries > 3) {
                     std::error_code rec;   // didn't work 3 times: stop trying, keep the runtime as is
                     std::filesystem::remove(pending, rec);
                 }
-                if (std::filesystem::exists(pending)) {
-                    // Once (after setup, or when asked): give the disk's free space back. Zero the
+                if (requested && std::filesystem::exists(pending)) {
+                    const auto activity = foreground_requests.load();
+                    // Explicit Settings request: give the disk's free space back. Zero the
                     // free space only when QEMU stores zero writes as nothing (else the image would
                     // grow to its full size), then shut down, rewrite the image, start again.
                     std::string qb;
@@ -729,7 +739,8 @@ int main() {
                     if (zeroes && streamer.copy_to_guest(wsm_root + "\\src\\wsm-guest\\agent\\wsm-shrink.sh",
                                                          "Library/Caches/WSM/wsm-shrink.sh"))
                         streamer.guest_exec("zsh ~/Library/Caches/WSM/wsm-shrink.sh", nullptr, 40 * 60 * 1000);
-                    if (streamer.window_count() == 0 && !installer.busy()) {
+                    if (wsm::runtime::maintenance_can_shutdown(activity, foreground_requests.load(),
+                            streamer.desktop_ready(), streamer.window_count(), installer.busy() || provisioner.busy() || streamer.launching())) {
                         if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
                         runtime.shutdown(e);
                         uint64_t b0 = 0, b1 = 0;
@@ -789,10 +800,14 @@ int main() {
                     hidden.swap(keep);
                 }
             }
-            // Seed the two built-in apps on a fresh runtime. Respect removals in hidden-apps.txt;
+            // Seed built-in apps, including the manager's System Apps folder. Respect removals;
             // the regular installer imports their real icons and creates the normal shortcuts.
             out = "APP|com.apple.Safari|/Applications/Safari.app\n"
                   "APP|com.apple.AppStore|/System/Applications/App Store.app\n" + out;
+            out += "APP|com.apple.finder|/System/Library/CoreServices/Finder.app\n"
+                   "APP|com.apple.systempreferences|/System/Applications/System Settings.app\n"
+                   "APP|com.apple.Console|/System/Applications/Utilities/Console.app\n"
+                   "APP|com.apple.DiskUtility|/System/Applications/Utilities/Disk Utility.app\n";
             std::istringstream lines(out);
             for (std::string l; std::getline(lines, l);) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
@@ -888,8 +903,60 @@ int main() {
 
     std::cout << "[wsmd] WSM Runtime Daemon listening on http://127.0.0.1:17421\n";
 
+    std::atomic<int> tray_request{-1};
+    wsm::runtime::TrayIcon tray;
+    tray.start([&](wsm::runtime::TrayAction action) { tray_request.store(static_cast<int>(action)); });
+
     std::mutex api_mutex;
     while (g_running.load()) {
+        const auto tray_action = tray_request.exchange(-1);
+        if (tray_action == static_cast<int>(wsm::runtime::TrayAction::Open)) {
+            wchar_t executable[32768]{}; GetModuleFileNameW(nullptr, executable, 32768);
+            const auto manager = std::filesystem::path(executable).parent_path() / "WsmManager.exe";
+            ShellExecuteW(nullptr, L"open", manager.c_str(), nullptr, manager.parent_path().c_str(), SW_SHOWNORMAL);
+        } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::StopRuntime)) {
+            if (!provisioner.busy()) {
+                if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
+                std::string stop_error; runtime.shutdown(stop_error);
+            }
+        } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::Quit)) {
+            // Finish normal guest shutdown when possible. During setup stop only our
+            // supervised children; the image, partial downloads and disk stay on disk.
+            if (!provisioner.busy()) {
+                if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
+                std::string stop_error; runtime.shutdown(stop_error);
+            }
+            wsm::runtime::stop_child_processes();
+            // A VM can predate this daemon (hot-swap). Its verified QMP endpoint is
+            // installation-local; never terminate QEMU processes by their name.
+            if (runtime.status().pid) {
+                std::string reply;
+                wsm::core::QmpUnixClient(runtime.qmp_socket()).execute("{\"execute\":\"quit\"}", reply, 3000);
+            }
+            HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
+            wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);
+            const auto manager = std::filesystem::path(self).parent_path() / "WsmManager.exe";
+            if (snapshot != INVALID_HANDLE_VALUE && Process32FirstW(snapshot, &entry)) do {
+                if (_wcsicmp(entry.szExeFile, L"WsmManager.exe") != 0 ||
+                    !wsm::runtime::process_runs_executable(entry.th32ProcessID, manager)) continue;
+                HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+                if (!process) continue;
+                EnumWindows([](HWND window, LPARAM pid) -> BOOL {
+                    DWORD owner = 0; GetWindowThreadProcessId(window, &owner);
+                    if (owner == static_cast<DWORD>(pid)) PostMessageW(window, WM_CLOSE, 0, 0);
+                    return TRUE;
+                }, entry.th32ProcessID);
+                if (WaitForSingleObject(process, 3000) == WAIT_TIMEOUT &&
+                    wsm::runtime::process_runs_executable(entry.th32ProcessID, manager)) TerminateProcess(process, 0);
+                CloseHandle(process);
+            } while (Process32NextW(snapshot, &entry));
+            if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
+            tray.stop(); closesocket(listen_sock);
+            // Setup workers may be unwinding after their child process exits. Exit as
+            // one process rather than destroy objects still captured by those workers.
+            ExitProcess(0);
+        }
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(listen_sock, &fds);
@@ -1091,7 +1158,7 @@ int main() {
             // Runtime state comes from the single runtime owner (reims-ctl); "ready" additionally
             // requires the in-guest helper to be connected.
             std::string state = wsm::runtime::rt_state_name(rt.state);
-            if (rt.state == wsm::runtime::RtState::Running && (!streamer.watching() || streamer.setup_active())) state = "waiting_for_guest";
+            if (rt.state == wsm::runtime::RtState::Running && !streamer.desktop_ready()) state = "waiting_for_guest";
             if (rt.state == wsm::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
                  << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
@@ -1114,6 +1181,7 @@ int main() {
         } else if (method == "GET" && path == "/api/vm/log") {
             resp = http_response(200, "OK", "{\"log\":\"" + json_escape_str(vm.read_qemu_log_tail(100)) + "\"}");
         } else if (method == "POST" && path == "/api/vm/start") {
+            ++foreground_requests;
             std::string start_err;
             uint64_t ms = 0;
             if (runtime.ensure_running(start_err, &ms)) {
@@ -1286,6 +1354,7 @@ int main() {
                 resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(imp_err) + "\"}");
             }
         } else if (method == "POST" && path == "/api/apps/launch") {
+            ++foreground_requests;
             std::string app_id = extract_http_body(req);
             wsm::runtime::AppBundleInfo info;
             if (!apps.find(app_id, info)) {
@@ -1357,6 +1426,7 @@ int main() {
             resp = http_response(200, "OK", installer.status_json());
         } else if (method == "GET" && path == "/api/stream/status") {
             resp = http_response(200, "OK", std::string("{\"watching\":") + (streamer.watching() ? "true" : "false") +
+                                 ",\"launching\":" + (streamer.launching() ? "true" : "false") +
                                  ",\"setup_active\":" + (streamer.setup_active() ? "true" : "false") +
                                  ",\"setup_needs_attention\":" + (streamer.setup_needs_attention() ? "true" : "false") +
                                  ",\"windows\":" + std::to_string(streamer.window_count()) +

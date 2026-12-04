@@ -3,6 +3,13 @@
 const API = location.origin.startsWith("http") ? location.origin : "http://127.0.0.1:17421";
 const $ = (id) => document.getElementById(id);
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const SYSTEM_APPS = [
+  { id: "com.apple.finder", name: "Finder", path: "/System/Library/CoreServices/Finder.app" },
+  { id: "com.apple.systempreferences", name: "System Settings", path: "/System/Applications/System Settings.app" },
+  { id: "com.apple.Console", name: "Console", path: "/System/Applications/Utilities/Console.app" },
+  { id: "com.apple.DiskUtility", name: "Disk Utility", path: "/System/Applications/Utilities/Disk Utility.app" },
+];
+const SYSTEM_APP_IDS = new Set(SYSTEM_APPS.map((app) => app.id));
 
 const state = {
   apps: [], runtime: "unknown", setup: null, busy: new Set(), running: new Set(),
@@ -106,8 +113,8 @@ function makeTile(app, i, firstPaint) {
   };
   if (state.glow.has(app.id)) node.style.setProperty("--glow", state.glow.get(app.id));
   if (state.justInstalled.has(app.id)) { node.classList.add("pop"); state.justInstalled.delete(app.id); }
-  node.addEventListener("click", () => openApp(app));
-  node.addEventListener("contextmenu", (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, app); });
+  node.addEventListener("click", () => app.builtin ? addBuiltin(app) : openApp(app));
+  node.addEventListener("contextmenu", (e) => { e.preventDefault(); if (!app.builtin) showMenu(e.clientX, e.clientY, app); });
   attachTilt(node);
   return node;
 }
@@ -151,9 +158,10 @@ function renderApps() {
 
   // Keyed update: tiles stay put (no re-entrance animation) when only their state changes.
   const firstPaint = !shelf.dataset.painted; shelf.dataset.painted = "1";
-  const keep = new Set(state.apps.map((a) => a.id));
+  const libraryApps = state.apps.filter((app) => !SYSTEM_APP_IDS.has(app.id));
+  const keep = new Set(libraryApps.map((a) => a.id));
   shelf.querySelectorAll(".tile[data-id]").forEach((n) => { if (!keep.has(n.dataset.id)) n.remove(); });
-  state.apps.forEach((app, i) => {
+  libraryApps.forEach((app, i) => {
     let node = shelf.querySelector(`.tile[data-id="${CSS.escape(app.id)}"]`);
     if (!node) {
       node = makeTile(app, i, firstPaint);
@@ -162,6 +170,7 @@ function renderApps() {
     }
     syncTileState(node, app);
   });
+  renderSystemApps(shelf);
   if (installing) installTile(state.install);
   else shelf.querySelector(".tile.installing")?.remove();
 
@@ -193,6 +202,48 @@ function renderApps() {
     add.onclick = addApp;
   }
   shelf.appendChild(add);
+}
+
+function renderSystemApps(shelf) {
+  let folder = shelf.querySelector(".system-folder");
+  if (!folder) {
+    folder = document.createElement("button");
+    folder.className = "tile system-folder";
+    folder.setAttribute("aria-haspopup", "dialog");
+    folder.innerHTML = '<span class="tile-icon"><span class="folder-preview"></span></span><span class="tile-name">System Apps</span><span class="tile-note">4 apps</span>';
+    for (const app of SYSTEM_APPS) {
+      const mini = document.createElement("span");
+      mini.className = "folder-mini";
+      const img = document.createElement("img"), fallback = document.createElement("span");
+      img.alt = ""; fallback.textContent = initials(app.name);
+      img.onload = () => { img.hidden = false; fallback.hidden = true; };
+      img.onerror = () => { img.hidden = true; fallback.hidden = false; };
+      img.src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}`;
+      mini.dataset.id = app.id; mini.append(img, fallback);
+      folder.querySelector(".folder-preview").appendChild(mini);
+    }
+    folder.onclick = () => $("system-apps").showModal();
+    attachTilt(folder);
+    shelf.appendChild(folder);
+  }
+  for (const app of SYSTEM_APPS) {
+    const registered = state.apps.find((entry) => entry.id === app.id);
+    const visible = registered || { ...app, builtin: true };
+    let tile = $("system-apps-grid").querySelector(`.tile[data-id="${app.id}"]`);
+    // Replace the initial shortcut once its real icon and launch entry arrive.
+    if (tile && tile.dataset.registered !== String(!!registered)) { tile.remove(); tile = null; }
+    if (!tile) {
+      tile = makeTile(visible, 0, false);
+      tile.dataset.registered = String(!!registered);
+      $("system-apps-grid").appendChild(tile);
+    }
+    syncTileState(tile, visible);
+    const mini = folder.querySelector(`.folder-mini[data-id="${app.id}"]`);
+    if (registered && !mini.dataset.registered) {
+      mini.dataset.registered = "1";
+      mini.querySelector("img").src = `${API}/api/apps/icon?id=${encodeURIComponent(app.id)}&ready=1`;
+    }
+  }
 }
 
 async function openApp(app) {

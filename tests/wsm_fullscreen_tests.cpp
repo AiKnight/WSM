@@ -17,9 +17,13 @@ int main(int argc, char** argv) {
     x = 10; y = 540; CHECK(!viewport_point(view, 800, 600, x, y));
     RootlessCompositor compositor;
     std::atomic<int> pointer_x{-1}, pointer_y{-1}, mouse_presses{0};
+    std::atomic<int> last_button{-1}, last_clicks{0};
     InputCallbacks callbacks;
     callbacks.on_mouse_move = [&](const wsm::proto::InputMouseMoveEvent& event) { pointer_x = event.x; pointer_y = event.y; };
-    callbacks.on_mouse_button = [&](const wsm::proto::InputMouseButtonEvent& event) { if (event.pressed) ++mouse_presses; };
+    callbacks.on_mouse_button = [&](const wsm::proto::InputMouseButtonEvent& event) {
+        last_button = event.button; last_clicks = event.clicks;
+        if (event.pressed) ++mouse_presses;
+    };
     std::string error;
     CHECK(compositor.start(callbacks, error));
     const auto title = "WSM fullscreen test " + std::to_string(GetCurrentProcessId());
@@ -67,6 +71,16 @@ int main(int argc, char** argv) {
     GetWindowRect(hwnd, &updated); CHECK(same_rect(updated, full));
     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON, 0);
     GetWindowRect(hwnd, &updated); CHECK(same_rect(updated, original));
+    const int presses_before = mouse_presses.load();
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(200, 100));
+    SendMessageW(hwnd, WM_RBUTTONUP, 0, MAKELPARAM(200, 100));
+    CHECK(last_button == 1 && mouse_presses == presses_before + 1);
+    SendMessageW(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(200, 100));
+    CHECK(last_button == 0 && last_clicks == 2 && mouse_presses == presses_before + 2);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(200, 100));
+    SendMessageW(hwnd, WM_NCRBUTTONDOWN, HTCAPTION, MAKELPARAM(original.left + 200, original.top + 15));
+    SendMessageW(hwnd, WM_NCRBUTTONUP, HTCAPTION, MAKELPARAM(original.left + 200, original.top + 15));
+    CHECK(last_button == 1 && mouse_presses == presses_before + 3);
     compositor.stop();
     std::cout << "PASS: F11/green button fullscreen, Escape restore, input scaling, menus and geometry stability\n";
 }

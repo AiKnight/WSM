@@ -1,15 +1,17 @@
 <p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="WSM icon"></p>
 <h1 align="center">WSM</h1>
 <p align="center"><strong>Windows Subsystem for macOS</strong><br>Like WSL — but for macOS apps.</p>
-<p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.2.3"> <img src="assets/branding/platform-badge.svg" alt="Windows x64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
+<p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.2.4"> <img src="assets/branding/platform-badge.svg" alt="Windows x64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
 
 WSM brings macOS applications to your Windows desktop. Inspired by the convenience of WSL, it manages a virtualized macOS runtime in the background and presents supported apps in their own windows alongside your Windows applications.
 
 After setup, add an app through the WSM library or open a supported Mac installer from File Explorer. WSM integrates app windows with the Windows taskbar, offers Start menu and desktop shortcuts, and provides shared clipboard and Windows drive access. The runtime can pause when idle and resume when needed.
 
-> **Compatibility:** Application support and functionality vary; some integrations are still being improved.
+> **Still in development — for users and media:** WSM is not yet fully stable or a finished product. Version 0.2.4 improves setup, app launching and everyday use, but bugs and compatibility limitations remain. Dropdown menus, scrolling and keyboard or mouse input can still occasionally feel delayed. An SSD makes a substantial difference to startup and app loading. Please keep these limitations in mind when trying or covering the project.
 
-[Download](https://github.com/mxhm11cr/WSM/releases/latest) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
+Please search existing [issues](https://github.com/mxhm11cr/WSM/issues) before opening a new one. Add useful details and diagnostics to an existing report when it matches your problem, rather than posting duplicates or repeated requests for updates. This project is still at the beginning: we need time to investigate, test and improve it. Thank you for giving us room to work and helping with clear, respectful reports.
+
+[Download 0.2.4](https://github.com/mxhm11cr/WSM/releases/download/v0.2.4/WSM-Setup-0.2.4.exe) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 
 ## See it running
 
@@ -32,6 +34,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 - **Individual app windows** — macOS applications appear alongside Windows applications, with their own taskbar icons.
 - **Fullscreen apps** — use the green window button, F11 or Alt+Enter; press Esc to return to the previous window size.
 - **App library and installation** — manage apps from WSM or open supported `.dmg`, `.pkg`, and `.app` files.
+- **System Apps folder** — find Finder, System Settings, Console and Disk Utility together in the library.
 - **GPU acceleration** — a virtual GPU exposes Metal support to the macOS runtime.
 - **Desktop integration** — shortcuts, keyboard mapping, clipboard sharing, and access to Windows drives.
 - **Background runtime** — WSM manages the runtime and can pause it when inactive.
@@ -48,7 +51,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 
 ### Installation
 
-1. Download [WSM-Setup-0.2.3.exe](https://github.com/mxhm11cr/WSM/releases/latest).
+1. Download [WSM-Setup-0.2.4.exe](https://github.com/mxhm11cr/WSM/releases/download/v0.2.4/WSM-Setup-0.2.4.exe).
 2. Run the installer and choose where to install WSM.
 3. Open WSM and follow the setup wizard to prepare the macOS runtime.
 4. Add a supported app or choose a built-in app from the library, then launch it from WSM or its shortcut.
@@ -77,6 +80,8 @@ Example measurements from a Windows 11 system with the WSM runtime on an SSD:
 | Compacted runtime disk | 18.7 GB |
 
 Results depend on hardware, storage, app, and configuration. See [performance notes](docs/PERFORMANCE.md) for more context.
+
+These are example measurements, not guaranteed timings. Cold starts and first app launches can be much slower on a hard disk, and occasional input or display delays remain under investigation.
 
 ## How it works
 
@@ -122,6 +127,8 @@ The macOS runtime needs to start after a full shutdown. Opening an app while it 
 
 ## Roadmap
 
+- Continue improving input latency, scrolling, app loading and setup reliability. We are aiming for a noticeably better experience after the December 5–6 weekend.
+- Work toward Xcode support and investigate additional macOS integrations such as iMessage and AirDrop. Our next update target is as early as December 5; this is a development goal, not a guarantee that these features will be available then.
 - Mirror the macOS menu bar into app windows.
 - Improve application compatibility and desktop integration.
 - Explore a lighter runtime mode.

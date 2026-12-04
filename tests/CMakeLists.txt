@@ -13,6 +13,9 @@ target_compile_definitions(wsm_app_sync_tests PRIVATE WSM_TEST_FIXTURE_DIR="${CM
 add_test(NAME wsm_app_sync_tests COMMAND wsm_app_sync_tests)
 
 add_executable(wsm_qmp_input_tests wsm_qmp_input_tests.cpp)
+add_executable(wsm_child_process_tests wsm_child_process_tests.cpp)
+target_link_libraries(wsm_child_process_tests PRIVATE wsm-appman)
+add_test(NAME wsm_child_process_tests COMMAND wsm_child_process_tests)
 target_link_libraries(wsm_qmp_input_tests PRIVATE wsm-core)
 add_test(NAME wsm_qmp_input_tests COMMAND wsm_qmp_input_tests)
 

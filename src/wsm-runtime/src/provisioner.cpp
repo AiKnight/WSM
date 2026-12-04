@@ -1,3 +1,4 @@
+#include "wsm/child_processes.hpp"
 #include "wsm/provisioner.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/qmp_unix.hpp"
@@ -9,6 +10,8 @@
 #include "wsm/runtime_storage.hpp"
 #include "wsm/recovery_script.hpp"
 #include "wsm/setup_resume.hpp"
+#include "wsm/ssh_tools.hpp"
+#include "wsm/vm_health.hpp"
 
 #include <windows.h>
 
@@ -162,7 +165,7 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
     SetEnvironmentVariableA("XDG_DATA_HOME", env_data.c_str());
     SetEnvironmentVariableA("XDG_CACHE_HOME", env_cache.c_str());
     std::vector<char> buf(cmd.begin(), cmd.end()); buf.push_back(0);
-    BOOL started = CreateProcessA(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root_.c_str(), &si, &pi);
+    BOOL started = wsm::runtime::create_owned_process_a(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root_.c_str(), &si, &pi);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!started) {
         CloseHandle(rd); CloseHandle(wr);
@@ -201,6 +204,25 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
 bool Provisioner::vm_running() const {
     std::string resp;
     return wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", resp, 1500);
+}
+
+bool Provisioner::recover_paused_setup_vm() {
+    std::string response;
+    if (!wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", response, 1500)) return false;
+    const auto state = qmp_status_name(response);
+    if (!unexpected_setup_stop(state)) return false;
+    if (state == "io-error") {
+        fail("The macOS disk reported an I/O error. Check free space and save a diagnostic report before retrying.");
+        return true;
+    }
+    if (++setup_crash_restarts_ > 6) {
+        fail("The macOS runtime repeatedly stopped during setup. Your installer and disk are preserved; save a diagnostic report.");
+        return true;
+    }
+    log("setup runtime stopped (" + state + "); restarting the existing disk, attempt " + std::to_string(setup_crash_restarts_));
+    if (reims("stop " + vm_ + " --force") != 0 || reims("start " + vm_) != 0)
+        fail("WSM couldn't restart the stopped macOS runtime. Your installer and disk are preserved.");
+    return true;
 }
 
 uint64_t Provisioner::disk_bytes() const {
@@ -347,7 +369,12 @@ bool Provisioner::step_create_runtime() {
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
     const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
     const std::string memory_arg = std::to_string(setup_memory_mib(host_mib)) + "M";
-    int rc = reims("create wsm-default --macos tahoe --offline --memory " + memory_arg + " --cpus 4 --ssh-port 2222 --network false --audio false", &create_output);
+    // Use the discovered image explicitly: a newer Apple catalog must not turn a
+    // reusable local installer into another full macOS download.
+    const std::string source = p.reuse_installer
+        ? " --installer \"" + p.installer_path + "\""
+        : " --macos tahoe --offline";
+    int rc = reims("create wsm-default" + source + " --memory " + memory_arg + " --cpus 4 --ssh-port 2222 --network false --audio false", &create_output);
     if (rc != 0) {
         if (create_output.find("a VM named wsm-default already exists") != std::string::npos)
             fail("A WSM runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
@@ -356,6 +383,9 @@ bool Provisioner::step_create_runtime() {
         return false;
     }
     reims("set wsm-default --env REIMS_VGPU_WINDOW=1");
+    // Keep the entire 128 GiB qcow2 L2 metadata table (16 MiB) in RAM during installation so
+    // macOS's ~200 GB of install I/O never thrashes NTFS with metadata seeks.
+    reims("set wsm-default --extra-args \"-set drive.disk.l2-cache-size=32M\"");
     return true;
 }
 
@@ -364,7 +394,14 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
     set(ProvState::BootingRecovery, 42, "Starting the macOS installer");
     if (!vm_running() && reims("start wsm-default") != 0) { fail("The macOS installer didn't start."); return false; }
     // Recovery's desktop is a mostly-dark full-screen picture; wait until it has drawn and settled.
+    // On a retry of an already-installed macOS, sshd can answer while the screen is still on the
+    // Apple boot logo (< 2% lit); detect that here so retries never time out at 42%.
     for (int t = 0; t < 600; t += 5) {
+        if (recover_paused_setup_vm()) {
+            if (snapshot().state == ProvState::Failed) return false;
+            Sleep(5000); continue;
+        }
+        if (t > 0 && t % 15 == 0 && ssh_ok(5000, false)) break;
         double lit = screen_fraction_nonblack();
         if (lit > 0.02) { Sleep(15000); break; }
         Sleep(5000);
@@ -374,30 +411,39 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
     // (e.g. Country) or the already-configured desktop/MiniBuddy (SSH reachable). Detect both
     // before open_recovery_terminal(), because sending Esc on Setup Assistant opens VoiceOver
     // Tutorial and makes Recovery Terminal retries fail.
-    if (ssh_ok(8000, false)) {
-        log("booting recovery: installed macOS account is already reachable; preserving disk and continuing sign-in");
-        std::error_code ec;
-        fs::remove(vm_dir_ + "\\wsm-installing", ec);
-        if (setup_detected) *setup_detected = true;
-        return true;
-    }
-    std::vector<uint8_t> frame; int fw = 0, fh = 0;
-    if (screen_dump(frame, fw, fh)) {
-        const auto first = recognize_setup_assistant(frame.data(), fw, fh);
-        if (first.step != SetupAssistantStep::Unknown) {
-            Sleep(2000);
-            std::vector<uint8_t> confirm; int cw = 0, ch = 0;
-            if (screen_dump(confirm, cw, ch) &&
-                recognize_setup_assistant(confirm.data(), cw, ch).step == first.step) {
-                log("booting recovery: installed macOS Setup Assistant detected; preserving disk and continuing account setup");
-                std::error_code ec;
-                fs::remove(vm_dir_ + "\\wsm-installing", ec);
-                if (setup_detected) *setup_detected = true;
-                return true;
+    auto detect_installed_macos = [&](const char* phase) {
+        if (ssh_ok(8000, false)) {
+            log(std::string("booting recovery (") + phase + "): installed macOS account is already reachable; preserving disk and continuing sign-in");
+            std::error_code ec;
+            fs::remove(vm_dir_ + "\\wsm-installing", ec);
+            if (setup_detected) *setup_detected = true;
+            return true;
+        }
+        std::vector<uint8_t> frame; int fw = 0, fh = 0;
+        if (screen_dump(frame, fw, fh)) {
+            const auto first = recognize_setup_assistant(frame.data(), fw, fh);
+            if (first.step != SetupAssistantStep::Unknown) {
+                Sleep(2000);
+                std::vector<uint8_t> confirm; int cw = 0, ch = 0;
+                if (screen_dump(confirm, cw, ch) &&
+                    recognize_setup_assistant(confirm.data(), cw, ch).step == first.step) {
+                    log(std::string("booting recovery (") + phase + "): installed macOS Setup Assistant detected; preserving disk and continuing account setup");
+                    std::error_code ec;
+                    fs::remove(vm_dir_ + "\\wsm-installing", ec);
+                    if (setup_detected) *setup_detected = true;
+                    return true;
+                }
             }
         }
+        return false;
+    };
+    if (detect_installed_macos("pre-terminal")) return true;
+    if (!open_recovery_terminal()) {
+        // An already-installed macOS can finish booting while Recovery Terminal retries run.
+        if (detect_installed_macos("post-terminal")) return true;
+        fail("WSM couldn't take control of the macOS installer.");
+        return false;
     }
-    if (!open_recovery_terminal()) { fail("WSM couldn't take control of the macOS installer."); return false; }
     return true;
 }
 
@@ -448,8 +494,10 @@ bool Provisioner::step_install() {
                 "/tmp/wsm-copy.log")) {
         fail("WSM couldn't send the installer copy command. Save a diagnostic report."); return false;
     }
-    if (verdict(1800, "installer copy", [this](int t) {
-            std::lock_guard<std::mutex> l(mu_); snap_.percent = 50 + std::min(8.0, t / 60.0); }) != Verdict::Green) {
+    if (verdict(7200, "installer copy", [this](int t) {
+            std::lock_guard<std::mutex> l(mu_); snap_.percent = 50 + std::min(7.0, t / 60.0);
+            snap_.detail = "Preparing the local installer; " + std::to_string(t / 60) + " min elapsed. Your downloaded installer is kept.";
+        }) != Verdict::Green) {
         fail("The macOS installer couldn't be copied to the disk."); return false;
     }
 
@@ -476,9 +524,13 @@ bool Provisioner::step_wait_first_boot() {
     const auto began = std::chrono::steady_clock::now();
     int last_detail_minute = -1;
     int last_wake = -60;
+    bool first_poll = true;
     for (int t = 0; t < 4 * 3600;) {
-        const int interval = t < 180 ? 5 : 20;
-        Sleep(interval * 1000);
+        if (!first_poll) {
+            const int interval = t < 180 ? 5 : 10;
+            Sleep(interval * 1000);
+        }
+        first_poll = false;
         t = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count());
         if (t / 60 != last_detail_minute) {
             last_detail_minute = t / 60;
@@ -489,6 +541,10 @@ bool Provisioner::step_wait_first_boot() {
         if (!vm_running()) {  // the guest powered off rather than restarting: start it again
             log("runtime stopped during install; starting it again");
             reims("start wsm-default");
+            continue;
+        }
+        if (recover_paused_setup_vm()) {
+            if (snapshot().state == ProvState::Failed) return false;
             continue;
         }
         // Recognize a stable first-boot Setup Assistant screen before the Recovery error-color
@@ -544,8 +600,8 @@ bool Provisioner::step_wait_first_boot() {
             wsm::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
             std::string response;
             q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":["
-                      "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":16000}},"
-                      "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":16000}}]}}", response);
+                      "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":1000}},"
+                      "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":1000}}]}}", response);
             q.send_key_qcode("shift");
         }
     }
@@ -570,11 +626,45 @@ int run_quiet(const std::string& cmdline, DWORD timeout_ms) {
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     std::string cl = cmdline;
-    if (!CreateProcessA(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return -1;
+    if (!wsm::runtime::create_owned_process_a(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return -1;
     if (WaitForSingleObject(pi.hProcess, timeout_ms) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 255);
     DWORD code = 255;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+int run_quiet_capture(const std::string& cmdline, DWORD timeout_ms, std::string& out) {
+    out.clear();
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOA si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    std::string cl = cmdline;
+    BOOL started = wsm::runtime::create_owned_process_a(nullptr, cl.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CloseHandle(wr);
+    if (!started) { CloseHandle(rd); return -1; }
+    if (WaitForSingleObject(pi.hProcess, timeout_ms) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 255);
+    DWORD avail = 0;
+    while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 && out.size() < 512) {
+        char buf[256];
+        DWORD got = 0;
+        const DWORD want = std::min<DWORD>(avail, sizeof(buf));
+        if (!ReadFile(rd, buf, want, &got, nullptr) || got == 0) break;
+        out.append(buf, got);
+    }
+    DWORD code = 255;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(rd);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
     return static_cast<int>(code);
 }
 
@@ -596,13 +686,14 @@ std::string kcpassword(const std::string& pw) {
 } // namespace
 
 bool Provisioner::make_payload(std::string& dir, std::string& err) {
+    if (!ssh_tools_available()) { err = ssh_tools_missing_message(); return false; }
     const std::string guest = root_ + "\\runtime\\config\\guest";
     const std::string key = guest + "\\id_ed25519", pwfile = guest + "\\password";
     std::error_code ec;
     fs::create_directories(guest, ec);
     // The runtime's SSH key: made once, on this PC, never shipped.
     if (!fs::exists(key, ec)) {
-        int rc = run_quiet("\"C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe\" -q -t ed25519 -N \"\" -C wsm-runtime -f \"" + key + "\"", 60000);
+        int rc = run_quiet(ssh_tool_command("ssh-keygen") + " -q -t ed25519 -N \"\" -C wsm-runtime -f \"" + key + "\"", 60000);
         if (rc != 0 || !fs::exists(key + ".pub", ec)) { err = "Windows' OpenSSH client (ssh-keygen) isn't available."; return false; }
     }
     // OpenSSH refuses a private key other accounts can read.
@@ -739,7 +830,7 @@ bool Provisioner::boot_into_recovery() {
 bool Provisioner::request_guest_restart() const {
     const std::string key = ssh_private_key_path(root_);
     if (key.empty()) return false;
-    const std::string cmd = "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -i \"" + key + "\"" +
+    const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
         " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
         " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
         " wsm@127.0.0.1 \"sudo -n /sbin/shutdown -r now\"";
@@ -749,7 +840,7 @@ bool Provisioner::request_guest_restart() const {
 bool Provisioner::ssh_ok(uint32_t timeout_ms, bool require_desktop) const {
     const std::string key = ssh_private_key_path(root_);
     if (key.empty()) return false;
-    std::string cmd = "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -i \"" + key + "\"" +
+    std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
                       " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
                       " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
                       // sshd answers before anyone is signed in: ready means WSM's account owns the
@@ -762,8 +853,22 @@ bool Provisioner::ssh_ok(uint32_t timeout_ms, bool require_desktop) const {
     return run_quiet(cmd, timeout_ms) == 0;
 }
 
+bool Provisioner::ssh_signin_status(uint32_t timeout_ms, std::string& summary) const {
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return false;
+    const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+        " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+        " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
+        " wsm@127.0.0.1 \"sudo -n true && echo console=$(stat -f %Su /dev/console) "
+        "finder=$(pgrep -x Finder | wc -l | tr -d ' ') "
+        "sa=$(pgrep -x 'Setup Assistant' | wc -l | tr -d ' ') "
+        "sb=$(pgrep -x SetupAssistantSpringboard | wc -l | tr -d ' ') "
+        "uau=$(pgrep -x UserAccountUpdater | wc -l | tr -d ' ')\"";
+    return run_quiet_capture(cmd, timeout_ms, summary) == 0;
+}
+
 // Only act on an exactly recognised setup screen, never an arbitrary blue button.
-bool Provisioner::click_blue_button() {
+bool Provisioner::click_blue_button(int* clicked_step) {
     std::vector<uint8_t> px; int w = 0, h = 0;
     if (!screen_dump(px, w, h)) return false;
     const auto first = recognize_setup_assistant(px.data(), w, h);
@@ -771,8 +876,9 @@ bool Provisioner::click_blue_button() {
     Sleep(500);
     if (!screen_dump(px, w, h)) return false;
     const auto second = recognize_setup_assistant(px.data(), w, h);
-    if (second.step != first.step || second.x != first.x || second.y != first.y) return false;
+    if (second.step != first.step || std::abs(second.x - first.x) > 128 || std::abs(second.y - first.y) > 128) return false;
     log("handling a recognised first-sign-in setup screen (step " + std::to_string(static_cast<int>(first.step)) + ")");
+    if (clicked_step) *clicked_step = static_cast<int>(first.step);
     return wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_mouse_click(first.x, first.y);
 }
 
@@ -787,7 +893,9 @@ bool Provisioner::step_first_boot_setup() {
     if (!make_payload(dir, err)) { fail(err); return false; }
 
     // The payload as a read-only FAT stick, only for this boot.
-    reims("stop " + vm_);
+    // macOS is at the read-only Setup Assistant Country screen, which ignores ACPI shutdown;
+    // force-stopping here avoids a 90 s ACPI timeout before Recovery starts.
+    reims("stop " + vm_ + " --force");
     if (reims("set " + vm_ + " --extra-args \"" + payload_extra_args(dir) + "\"") != 0) {
         fail("WSM couldn't attach its setup files to Recovery. Save a diagnostic report.");
         return false;
@@ -829,7 +937,16 @@ bool Provisioner::step_first_boot_setup() {
         for (int i = 0; i < 60 && vm_running(); ++i) Sleep(1000);
     }
     reims("stop " + vm_ + " --force");   // only if it's somehow still there
-    reims("set " + vm_ + " --extra-args \"\"");
+    // Enable the fast runtime QEMU options immediately before 96% first boot (VNC frame push,
+    // 32 MiB qcow2 L2 cache, detect-zeroes, and dedicated input/capture QMP sockets) so apps
+    // launch with low latency the instant setup finishes without requiring an extra restart.
+    {
+        std::string d = vm_dir_;
+        for (auto& c : d) if (c == '\\') c = '/';
+        reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + "\"");
+    }
     std::error_code ec;
     fs::remove_all(dir, ec);   // holds the password in clear text
     if (!ok) { fail(err); return false; }
@@ -855,10 +972,39 @@ bool Provisioner::wait_for_first_sign_in() {
     const auto start = std::chrono::steady_clock::now();
     int last_click = 0;
     int last_diag_frame = -30;
+    int last_diag_log = -60;
+    int last_ssh_probe = -15;
+    int last_wake = -60;
     int welcome_since = -1;
+    int ssh_stalled_since = -1;
+    int last_clicked_step = 0;
+    int same_step_clicks = 0;
+    int stopped_restarts = 0;
     const bool new_install = !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json");
     const auto restart_marker = vm_dir_ + "\\wsm-welcome-restart";
     bool restart_attempted = fs::exists(restart_marker);
+    int uau_since = -1;
+    bool uau_unstuck = false;
+    auto unstick_account_updater = [&]() {
+        const std::string key = ssh_private_key_path(root_);
+        if (key.empty()) return false;
+        const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+            " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+            " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
+            " wsm@127.0.0.1 \"V=$(defaults read /System/Library/CoreServices/SystemVersion ProductVersion 2>/dev/null); "
+            "B=$(defaults read /System/Library/CoreServices/SystemVersion ProductBuildVersion 2>/dev/null); "
+            "if [ -n \\\"$V\\\" ] && [ -n \\\"$B\\\" ]; then "
+            "defaults write com.apple.loginwindow BuildVersionStampAsString -string \\\"$B\\\"; "
+            "defaults write com.apple.loginwindow SystemVersionStampAsString -string \\\"$V\\\"; "
+            "defaults write com.apple.loginwindow lastUpdatedBuildVersion -string \\\"$B\\\"; "
+            "defaults write com.apple.loginwindow lastUpdatedSystemVersion -string \\\"$V\\\"; "
+            "defaults write com.apple.UserAccountUpdater lastUpdatedBuildVersion -string \\\"$B\\\"; "
+            "defaults write com.apple.UserAccountUpdater lastUpdatedSystemVersion -string \\\"$V\\\"; fi; "
+            "sudo -n pkill -TERM -x IndexSettings 2>/dev/null; "
+            "sudo -n pkill -TERM -x languageassetd 2>/dev/null; sleep 2; "
+            "sudo -n pkill -9 -x UserAccountUpdater 2>/dev/null; true\"";
+        return run_quiet(cmd, 15000) == 0;
+    };
     auto save_signin_screen = [&]() {
         std::vector<uint8_t> snap; int sw = 0, sh = 0;
         if (!screen_dump(snap, sw, sh)) return;
@@ -870,38 +1016,128 @@ bool Provisioner::wait_for_first_sign_in() {
     for (;;) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
         if (elapsed >= 20 * 60) break;
+        if (!vm_running()) {
+            Sleep(3000);
+            if (!vm_running()) {
+                if (++stopped_restarts > 6) {
+                    fail("The macOS runtime repeatedly stopped during first sign-in. Save a diagnostic report.");
+                    return false;
+                }
+                log("runtime stopped during first sign-in; starting it again (attempt " + std::to_string(stopped_restarts) + ")");
+                reims("start " + vm_);
+                welcome_since = -1;
+                ssh_stalled_since = -1;
+                Sleep(5000);
+                continue;
+            }
+        }
+        if (recover_paused_setup_vm()) {
+            if (snapshot().state == ProvState::Failed) return false;
+            welcome_since = -1;
+            ssh_stalled_since = -1;
+            Sleep(5000); continue;
+        }
         if (ssh_ok(8000)) { log("first-boot setup: runtime reachable after " + std::to_string(elapsed) + " s"); return true; }
         {
             std::lock_guard<std::mutex> l(mu_);
             snap_.detail = "Waiting for the macOS desktop; " + std::to_string(elapsed / 60) + " min elapsed.";
         }
-        if (static_cast<int>(elapsed) - last_diag_frame >= 30) {
+        const int now_s = static_cast<int>(elapsed);
+        if (now_s - last_diag_frame >= 30) {
             save_signin_screen();
-            last_diag_frame = static_cast<int>(elapsed);
+            last_diag_frame = now_s;
+        }
+        SetupAssistantStep current_step = SetupAssistantStep::Unknown;
+        {
+            std::vector<uint8_t> pixels; int w = 0, h = 0;
+            if (screen_dump(pixels, w, h)) {
+                current_step = recognize_setup_assistant(pixels.data(), w, h).step;
+                if (now_s - last_wake >= 60 && screen_fraction_nonblack() <= 0.05) {
+                    last_wake = now_s;
+                    wsm::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+                    std::string response;
+                    q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":["
+                              "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":1000}},"
+                              "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":1000}}]}}", response);
+                    q.send_key_qcode("shift");
+                }
+            }
+        }
+        if (current_step == SetupAssistantStep::WelcomePending) {
+            if (welcome_since < 0) welcome_since = now_s;
+        } else {
+            welcome_since = -1;
+        }
+        if (now_s >= 30 && now_s - last_click >= 10) {
+            int clicked_step = 0;
+            const bool clicked = click_blue_button(&clicked_step);
+            last_click = now_s;
+            if (clicked) {
+                if (clicked_step != last_clicked_step) {
+                    last_clicked_step = clicked_step;
+                    same_step_clicks = 1;
+                    ssh_stalled_since = -1;
+                } else {
+                    ++same_step_clicks;
+                    if (same_step_clicks < 6) ssh_stalled_since = -1;
+                }
+                welcome_since = -1;
+            }
+        }
+        if (now_s >= 30 && now_s - last_ssh_probe >= 15) {
+            last_ssh_probe = now_s;
+            std::string status;
+            if (ssh_signin_status(8000, status)) {
+                // Never treat active first-login account initialization (UserAccountUpdater) as
+                // a stall; rebooting mid-initialization forces macOS to redo it from scratch.
+                const bool initializing_account = status.find("uau=0") == std::string::npos;
+                if (initializing_account) {
+                    ssh_stalled_since = -1;
+                    if (uau_since < 0) uau_since = now_s;
+                    if (!uau_unstuck && now_s - uau_since >= 180) {
+                        uau_unstuck = true;
+                        log("UserAccountUpdater hung for 180 s during first sign-in; clearing hung updater so Finder can start");
+                        unstick_account_updater();
+                        uau_since = -1;
+                    }
+                } else {
+                    uau_since = -1;
+                    if (ssh_stalled_since < 0) ssh_stalled_since = now_s;
+                }
+                if (now_s - last_diag_log >= 60) {
+                    log("first-sign-in waiting (" + std::to_string(now_s) + " s): " + status +
+                        " step=" + std::to_string(static_cast<int>(current_step)));
+                    last_diag_log = now_s;
+                }
+            } else {
+                ssh_stalled_since = -1;
+            }
         }
         if (new_install && !restart_attempted) {
-            std::vector<uint8_t> pixels; int w = 0, h = 0;
-            const bool pending = screen_dump(pixels, w, h) &&
-                recognize_setup_assistant(pixels.data(), w, h).step == SetupAssistantStep::WelcomePending;
-            if (!pending) welcome_since = -1;
-            else if (welcome_since < 0) welcome_since = static_cast<int>(elapsed);
-            if (pending && welcome_restart_due(new_install, restart_attempted, static_cast<int>(elapsed) - welcome_since) && ssh_ok(10000, false)) {
-                // This is the final welcome animation, not installation or an account/security
-                // prompt. A graceful restart completed it on the affected runtime. Limit this
-                // recovery to a new installation and persist the attempt to prevent reboot loops.
+            const int welcome_elapsed = welcome_since >= 0 ? now_s - welcome_since : 0;
+            const int ssh_stalled = ssh_stalled_since >= 0 ? now_s - ssh_stalled_since : 0;
+            const bool welcome_due = welcome_restart_due(new_install, restart_attempted, welcome_elapsed);
+            if (first_sign_in_restart_due(new_install, restart_attempted, welcome_elapsed, ssh_stalled) &&
+                (ssh_stalled >= 180 || ssh_ok(10000, false))) {
+                // Offline setup already succeeded (SSH + passwordless sudo work), but macOS is
+                // stuck on the final Welcome animation or stalled before Finder/desktop appears.
+                // One graceful guest restart resolves this on Tahoe. Persist the marker so this
+                // recovery runs at most once per new installation and can never reboot-loop.
                 std::ofstream marker(restart_marker, std::ios::binary);
-                marker << "one graceful final-welcome restart\n"; marker.close();
+                marker << (welcome_due ? "one graceful final-welcome restart\n" : "one graceful first-sign-in stall restart\n");
+                marker.close();
                 if (!marker) { fail("WSM couldn't save its setup recovery state. Save a diagnostic report."); return false; }
                 restart_attempted = true;
-                log("final Welcome animation stalled for 120 s; requesting one graceful macOS restart");
+                welcome_since = -1;
+                ssh_stalled_since = -1;
+                log(welcome_due
+                    ? "final Welcome animation stalled for 120 s; requesting one graceful macOS restart"
+                    : "SSH reachable for 180 s without desktop progress; requesting one graceful macOS restart");
                 const bool accepted = request_guest_restart();
-                log(accepted ? "graceful Welcome restart accepted" : "Welcome restart request ended; waiting to verify the desktop");
+                log(accepted ? "graceful first-sign-in restart accepted" : "first-sign-in restart request ended; waiting to verify the desktop");
                 Sleep(10000);
                 continue;
             }
-        }
-        if (elapsed >= 60 && elapsed - last_click >= 15) {
-            click_blue_button(); last_click = static_cast<int>(elapsed);
         }
         Sleep(5000);
     }
@@ -911,12 +1147,14 @@ bool Provisioner::wait_for_first_sign_in() {
 }
 
 bool Provisioner::repair_first_boot(const std::string& vm, int ssh_port, std::string& err) {
+    if (!ssh_tools_available()) { err = ssh_tools_missing_message(); return false; }
     if (running_.exchange(true)) { err = "Setup is already running."; return false; }
     vm_ = vm;
     ssh_port_ = ssh_port;
     vm_dir_ = root_ + "\\runtime\\reims-ctl\\vms\\" + vm;
     { std::lock_guard<std::mutex> l(mu_); snap_ = {}; }
     if (worker_.joinable()) worker_.join();
+    setup_crash_restarts_ = 0;
     worker_ = std::thread([this] {
         SetupLock lock(root_);
         if (step_first_boot_setup()) {
@@ -966,7 +1204,9 @@ bool Provisioner::begin(bool license_accepted, std::string& err) {
 }
 
 void Provisioner::run() {
+    setup_crash_restarts_ = 0;
     set(ProvState::Preparing, 1, "Checking this PC");
+    if (!ssh_tools_available()) { fail(ssh_tools_missing_message()); return; }
     if (!fs::exists(reims_ctl_)) { fail("WSM's runtime components are missing. Reinstall WSM."); return; }
     const auto whpx = wsm::core::probe_whpx(true);
     if (!whpx.hypervisor_present || !whpx.partition_create_verified) {

@@ -25,9 +25,11 @@ struct Sample {
     }
 };
 constexpr Sample samples[] = {
-    {SetupAssistantStep::Country,          58,23,102,38, sample_country,           0,0, 1744, 984, true},
-    {SetupAssistantStep::Country,          58,23,102,38, sample_country_25g342,    0,0, 1920,1080, true},
-    {SetupAssistantStep::Country,          58,23,102,38, sample_country_tahoe_hidpi,0,0, 1744, 984, true},
+    // Match only the globe icon and "Select Your Country or Region" header (y=[23..36)),
+    // above the list box so unfocused grey selection bars or scrolled lists still match.
+    {SetupAssistantStep::Country,          58,23,102,36, sample_country,           0,0, 1744, 984, true},
+    {SetupAssistantStep::Country,          58,23,102,36, sample_country_25g342,    0,0, 1920,1080, true},
+    {SetupAssistantStep::Country,          58,23,102,36, sample_country_tahoe_hidpi,0,0, 1744, 984, true},
     // Choose only downloading, never automatic installation, on this exact update screen.
     {SetupAssistantStep::Update,           58,23,104,46, sample_update,         325,414, 1744, 984, true},
     {SetupAssistantStep::Account,          58,24,100,57,sample_account,           335,401, 1920,1080, true},
@@ -50,6 +52,9 @@ constexpr Sample samples[] = {
     {SetupAssistantStep::Welcome,          55,30,105,84,sample_welcome,           480,481, 1920,1080, false},
     {SetupAssistantStep::Welcome,          55,36,105,84,sample_welcome_tahoe,     480,477, 1808,1020, false},
     {SetupAssistantStep::WelcomePending,   52,35,108,50,sample_welcome_pending,     0,0, 1920,1080, false},
+    // The daylight Tahoe Welcome animation has no Get Started button yet.
+    // It is a read-only marker, used only for the bounded first-sign-in recovery.
+    {SetupAssistantStep::WelcomePending,   54,36,107,49,sample_welcome_pending_tahoe,0,0, 848,480, false},
 };
 
 struct WhiteCardRect {
@@ -296,6 +301,134 @@ SetupAssistantAction recognize_setup_assistant(const uint8_t* rgb, int width, in
                     const int dx_range = (sample.step == SetupAssistantStep::Country ? 6 : 2) * dpi;
                     const int dy_range = (sample.step == SetupAssistantStep::Country ? 12 : 6) * dpi;
                     eval_mapped(sample, origin_x, origin_y, scale_x, scale_y, dx_range, dy_range);
+                }
+            }
+        }
+        // Pass 4: resolution-independent daylight Lake Tahoe Welcome matcher.
+        // The Lake Tahoe wallpaper scales with aspect-fill (cover) while "welcome" and the
+        // white "Get Started" pill button stay at fixed 1x/2x point size (~105x35 pt) anchored
+        // near bottom-center. Verify BOTH the Lake Tahoe rocks/water backdrop AND the exact
+        // "Get Started" pill text so no desktop or normal app can ever trigger a false click.
+        if (best_action.step == SetupAssistantStep::Unknown && !card.valid) {
+            const double wp_scale = std::max(static_cast<double>(width) / 160.0, static_cast<double>(height) / 90.0);
+            const double wp_ox = (static_cast<double>(width) - 160.0 * wp_scale) * 0.5;
+            const double wp_oy = (static_cast<double>(height) - 90.0 * wp_scale) * 0.5;
+            double wp_err_sum = 0.0;
+            size_t wp_n = 0;
+            bool wp_ok = true;
+            for (int y = 49; y < 72 && wp_ok; ++y) {
+                const int py0 = static_cast<int>(std::floor(wp_oy + y * wp_scale));
+                const int py1 = std::max(py0 + 1, static_cast<int>(std::floor(wp_oy + (y + 1) * wp_scale)));
+                if (py0 < 0 || py1 > height) { wp_ok = false; break; }
+                for (int x = 55; x < 105; ++x) {
+                    const int px0 = static_cast<int>(std::floor(wp_ox + x * wp_scale));
+                    const int px1 = std::max(px0 + 1, static_cast<int>(std::floor(wp_ox + (x + 1) * wp_scale)));
+                    if (px0 < 0 || px1 > width) { wp_ok = false; break; }
+                    const size_t toff = (static_cast<size_t>(y - 36) * 50 + (x - 55)) * 3;
+                    for (int c = 0; c < 3; ++c) {
+                        const int delta = rect_avg(px0, py0, px1, py1, c) - sample_welcome_tahoe[toff + c];
+                        wp_err_sum += delta < 0 ? -delta : delta;
+                        ++wp_n;
+                    }
+                }
+            }
+            if (wp_ok && wp_n > 0 && wp_err_sum / static_cast<double>(wp_n) <= 4.5) {
+                auto is_bright = [&](int x, int y) {
+                    const size_t off = (static_cast<size_t>(y) * width + x) * 3;
+                    return rgb[off] >= 230 && rgb[off + 1] >= 230 && rgb[off + 2] >= 230;
+                };
+                const int cx = width / 2;
+                const int x_min = width * 35 / 100;
+                const int x_max = width * 65 / 100;
+                const int max_gap = std::max(18, width / 80);
+                const int probe_span = std::min(40, width / 10);
+                struct PillRow { int y, lx, rx; };
+                std::vector<PillRow> rows;
+                for (int y = height * 72 / 100; y < height * 96 / 100; ++y) {
+                    int seed = -1;
+                    for (int d = 0; d <= probe_span && seed < 0; ++d) {
+                        if (cx - d >= x_min && is_bright(cx - d, y)) seed = cx - d;
+                        else if (cx + d < x_max && is_bright(cx + d, y)) seed = cx + d;
+                    }
+                    if (seed < 0) continue;
+                    int lx = seed, gap = 0;
+                    for (int x = seed; x >= x_min; --x) {
+                        if (is_bright(x, y)) { lx = x; gap = 0; }
+                        else if (++gap > max_gap) break;
+                    }
+                    int rx = seed; gap = 0;
+                    for (int x = seed; x < x_max; ++x) {
+                        if (is_bright(x, y)) { rx = x; gap = 0; }
+                        else if (++gap > max_gap) break;
+                    }
+                    const int rw = rx - lx + 1;
+                    const int mid = (lx + rx) / 2;
+                    if (rw >= 75 && rw <= 280 && std::abs(mid - cx) <= std::max(12, width / 40))
+                        rows.push_back({y, lx, rx});
+                }
+                size_t best_b = 0, best_len = 0;
+                for (size_t i = 0; i < rows.size();) {
+                    size_t j = i + 1;
+                    while (j < rows.size() && rows[j].y <= rows[j - 1].y + 2) ++j;
+                    if (j - i > best_len) { best_b = i; best_len = j - i; }
+                    i = j;
+                }
+                if (best_len >= 24) {
+                    const int by0 = rows[best_b].y;
+                    const int by1 = rows[best_b + best_len - 1].y + 1;
+                    const int bh = by1 - by0;
+                    std::vector<int> lxs, rxs;
+                    lxs.reserve(best_len); rxs.reserve(best_len);
+                    for (size_t i = best_b; i < best_b + best_len; ++i) {
+                        lxs.push_back(rows[i].lx);
+                        rxs.push_back(rows[i].rx);
+                    }
+                    std::sort(lxs.begin(), lxs.end());
+                    std::sort(rxs.begin(), rxs.end());
+                    const int bx0 = lxs[lxs.size() / 4];
+                    const int bx1 = rxs[rxs.size() * 3 / 4] + 1;
+                    const int bw = bx1 - bx0;
+                    const double aspect = static_cast<double>(bw) / static_cast<double>(bh);
+                    const int dpi = (bw >= 150 && bh >= 50) ? 2 : 1;
+                    if (aspect >= 2.3 && aspect <= 3.6 &&
+                        bw >= 88 * dpi && bw <= 124 * dpi &&
+                        bh >= 26 * dpi && bh <= 44 * dpi) {
+                        const int pcx = (bx0 + bx1) / 2;
+                        const int pcy = (by0 + by1) / 2;
+                        const int pw = 80 * dpi;
+                        const int ph = 20 * dpi;
+                        const unsigned char* tmpl = (dpi == 2) ? sample_get_started_2x : sample_get_started_1x;
+                        double best_pill_err = std::numeric_limits<double>::max();
+                        for (int dy = -3 * dpi; dy <= 3 * dpi; ++dy) {
+                            for (int dx = -3 * dpi; dx <= 3 * dpi; ++dx) {
+                                const int x0 = pcx + dx - pw / 2;
+                                const int y0 = pcy + dy - ph / 2;
+                                if (x0 < 0 || y0 < 0 || x0 + pw > width || y0 + ph > height) continue;
+                                double err_sum = 0.0;
+                                size_t n = 0;
+                                for (int gy = 0; gy < 5; ++gy) {
+                                    const int py0 = y0 + gy * ph / 5;
+                                    const int py1 = std::max(py0 + 1, y0 + (gy + 1) * ph / 5);
+                                    for (int gx = 0; gx < 20; ++gx) {
+                                        const int px0 = x0 + gx * pw / 20;
+                                        const int px1 = std::max(px0 + 1, x0 + (gx + 1) * pw / 20);
+                                        for (int c = 0; c < 3; ++c) {
+                                            const int delta = rect_avg(px0, py0, px1, py1, c) - tmpl[n++];
+                                            err_sum += delta < 0 ? -delta : delta;
+                                        }
+                                    }
+                                }
+                                const double e = err_sum / static_cast<double>(n);
+                                if (e < best_pill_err) best_pill_err = e;
+                            }
+                        }
+                        if (best_pill_err <= 2.5) {
+                            const int qx = std::clamp(static_cast<int>(static_cast<double>(pcx) * 32767.0 / width + 0.5), 0, 32767);
+                            const int qy = std::clamp(static_cast<int>(static_cast<double>(pcy) * 32767.0 / height + 0.5), 0, 32767);
+                            best_action = {SetupAssistantStep::Welcome, qx, qy};
+                            best_error = 0.0;
+                        }
+                    }
                 }
             }
         }

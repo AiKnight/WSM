@@ -436,6 +436,21 @@ struct RootlessCompositor::Impl {
                     return 0;
                 }
                 break;
+            case WM_NCRBUTTONDOWN: case WM_NCRBUTTONUP: case WM_NCRBUTTONDBLCLK:
+            case WM_NCMBUTTONDOWN: case WM_NCMBUTTONUP: case WM_NCMBUTTONDBLCLK:
+                if (self->callbacks.on_mouse_button) {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &pt);
+                    if (!self->map_point(wid, pt.x, pt.y)) return 0;
+                    proto::InputMouseButtonEvent ev{};
+                    ev.window_id = wid; ev.x = pt.x; ev.y = pt.y;
+                    ev.button = (msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP || msg == WM_NCRBUTTONDBLCLK) ? 1 : 2;
+                    ev.pressed = msg != WM_NCRBUTTONUP && msg != WM_NCMBUTTONUP;
+                    ev.clicks = (msg == WM_NCRBUTTONDBLCLK || msg == WM_NCMBUTTONDBLCLK) ? 2 : 1;
+                    ev.modifiers = current_modifiers();
+                    self->callbacks.on_mouse_button(ev);
+                }
+                return 0;
             case WM_NCLBUTTONUP:
                 if (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE) return 0;
                 break;
@@ -506,27 +521,34 @@ struct RootlessCompositor::Impl {
             case WM_LBUTTONDOWN: case WM_LBUTTONUP:
             case WM_RBUTTONDOWN: case WM_RBUTTONUP:
             case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+            case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_MBUTTONDBLCLK: {
+                const bool pressed = msg != WM_LBUTTONUP && msg != WM_RBUTTONUP && msg != WM_MBUTTONUP;
                 // Keep receiving moves while a button is held (drags that leave the window).
-                if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) SetCapture(hwnd);
+                if (pressed) SetCapture(hwnd);
                 else if (!(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) ReleaseCapture();
                 if (self->callbacks.on_mouse_button) {
                     proto::InputMouseButtonEvent ev{};
                     ev.window_id = wid;
                     ev.x = GET_X_LPARAM(lParam);
                     ev.y = GET_Y_LPARAM(lParam);
-                    if (!self->map_point(wid, ev.x, ev.y) &&
-                        (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)) return 0;
-                    ev.button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? 0
-                              : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 1 : 2;
-                    ev.pressed = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) ? 1 : 0;
+                    if (!self->map_point(wid, ev.x, ev.y) && pressed) return 0;
+                    ev.button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK) ? 0
+                              : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK) ? 1 : 2;
+                    ev.pressed = pressed ? 1 : 0;
+                    ev.clicks = (msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDBLCLK) ? 2 : 1;
                     ev.modifiers = current_modifiers();
                     self->callbacks.on_mouse_button(ev);
                 }
                 return 0;
+            }
             case WM_MOUSEWHEEL:
                 if (self->callbacks.on_scroll) {
                     proto::InputScrollEvent ev{};
                     ev.window_id = wid;
+                    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &point);
+                    ev.x = point.x; ev.y = point.y;
+                    if (!self->map_point(wid, ev.x, ev.y)) return 0;
                     ev.delta_y = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
                     ev.modifiers = current_modifiers();
                     self->callbacks.on_scroll(ev);

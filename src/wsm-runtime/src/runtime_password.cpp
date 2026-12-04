@@ -1,6 +1,8 @@
+#include "wsm/child_processes.hpp"
 #include "wsm/runtime_password.hpp"
 #include "wsm/guest_app_path.hpp"
 #include "wsm/ssh_private_key.hpp"
+#include "wsm/ssh_tools.hpp"
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
@@ -33,14 +35,14 @@ int run_guest_script(const std::string& root, const std::string& script) {
     if (nul == INVALID_HANDLE_VALUE) { CloseHandle(read_pipe); CloseHandle(write_pipe); return -1; }
     std::string key = ssh_private_key_path(root);
     if (key.empty()) { CloseHandle(read_pipe); CloseHandle(write_pipe); CloseHandle(nul); return -1; }
-    std::string cmd = "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -T -i \"" + key +
+    std::string cmd = ssh_tool_command("ssh") + " -T -i \"" + key +
         "\" -p 2222 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
         " -o LogLevel=ERROR -o ConnectTimeout=8 wsm@127.0.0.1 /bin/sh -s";
     STARTUPINFOA si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE; si.hStdInput = read_pipe; si.hStdOutput = nul; si.hStdError = nul;
     PROCESS_INFORMATION pi{};
     std::vector<char> line(cmd.begin(), cmd.end()); line.push_back(0);
-    BOOL started = CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+    BOOL started = wsm::runtime::create_owned_process_a(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
                                   nullptr, nullptr, &si, &pi);
     CloseHandle(read_pipe); CloseHandle(nul);
     if (!started) { CloseHandle(write_pipe); return -1; }

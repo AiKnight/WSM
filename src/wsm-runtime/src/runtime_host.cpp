@@ -1,6 +1,9 @@
+#include "wsm/child_processes.hpp"
 #include "wsm/runtime_host.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/qemu_extra_args.hpp"
+#include "wsm/process_identity.hpp"
+#include "wsm/vm_health.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -46,7 +49,7 @@ int RuntimeHost::reims(const std::string& args, std::string* out) const {
     si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = nul;   // never wait on an input nobody gives
     PROCESS_INFORMATION pi{};
     std::vector<char> buf(cmd.begin(), cmd.end()); buf.push_back(0);
-    BOOL started = CreateProcessA(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root_.c_str(), &si, &pi);
+    BOOL started = wsm::runtime::create_owned_process_a(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root_.c_str(), &si, &pi);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!started) {
         CloseHandle(rd); CloseHandle(wr); return -1;
@@ -67,12 +70,7 @@ uint32_t RuntimeHost::pid() const {
     std::ifstream f(vm_dir_ + "\\qemu.pid");
     uint32_t p = 0;
     if (!(f >> p) || !p) return 0;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, p);
-    if (!h) return 0;
-    DWORD code = 0;
-    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
-    CloseHandle(h);
-    return alive ? p : 0;
+    return process_runs_executable(p, root_ + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe") ? p : 0;
 }
 
 bool RuntimeHost::qmp(const std::string& json, std::string& resp, uint32_t timeout_ms) const {
@@ -126,8 +124,39 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     // (two QEMUs on one disk) or change its options meanwhile.
     if (std::filesystem::exists(root_ + "\\runtime\\config\\setup-running")) { err = "macOS is still being set up."; return false; }
     if (st.state == RtState::Running || st.state == RtState::Starting) return done();
-    if (st.state == RtState::Paused) { if (!resume(err)) return false; return done(); }
+    if (st.state == RtState::Paused) {
+        if (!resume(err)) return false;
+        Sleep(250);
+        if (status().state != RtState::Paused) return done();
+        std::ifstream log_file(vm_dir_ + "\\qemu.log", std::ios::binary | std::ios::ate);
+        std::string tail;
+        if (log_file) {
+            const auto end = log_file.tellg();
+            log_file.seekg(end > std::streamoff(8192) ? end - std::streamoff(8192) : std::streampos(0));
+            tail.assign(std::istreambuf_iterator<char>(log_file), {});
+        }
+        if (tail.find("WHPX: Unexpected VP exit code 4") == std::string::npos) {
+            err = "The macOS runtime remains paused. Save a diagnostic report in Settings.";
+            return false;
+        }
+        std::lock_guard<std::mutex> l(mu_);
+        if (reims("stop " + vm_ + " --force") != 0 || reims("start " + vm_) != 0) {
+            err = "The stopped macOS runtime couldn't be restarted."; return false;
+        }
+        return done();
+    }
     std::lock_guard<std::mutex> l(mu_);
+    // A PID may now belong to another program. Preserve its file for diagnostics, and
+    // never let a stale PID prevent startup or cause an unrelated process to be stopped.
+    if (!pid() && fs::exists(vm_dir_ + "\\qemu.pid")) {
+        std::string reply;
+        if (qmp("{\"execute\":\"query-status\"}", reply, 500)) {
+            err = "The runtime process identity couldn't be verified. Save a diagnostic report."; return false;
+        }
+        std::error_code ec;
+        fs::rename(vm_dir_ + "\\qemu.pid", vm_dir_ + "\\qemu.pid.stale-" + std::to_string(GetTickCount64()), ec);
+        if (ec) { err = "WSM couldn't preserve the stale runtime process record."; return false; }
+    }
     apply_profile();
     std::string out;
     if (reims("start " + vm_, &out) != 0) { err = "The macOS runtime didn't start."; return false; }
@@ -158,8 +187,9 @@ void RuntimeHost::apply_profile() {
     // held open for input and frame capture (QEMU serves one client per QMP socket).
     std::string d = vm_dir_;
     for (auto& c : d) if (c == '\\') c = '/';
-    if (all.find("unix:" + d + "/wsm-cap.sock") == std::string::npos) {
-        reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on"
+    if (all.find("unix:" + d + "/wsm-cap.sock") == std::string::npos ||
+        all.find("l2-cache-size=32M") == std::string::npos) {
+        reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + "\"");
     }
@@ -216,7 +246,7 @@ bool RuntimeHost::compact(std::string& err, uint64_t* before_bytes, uint64_t* af
         si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
         std::string cl = cmdline;
-        if (!CreateProcessA(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+        if (!wsm::runtime::create_owned_process_a(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                             nullptr, nullptr, &si, &pi)) return -1;
         DWORD w = WaitForSingleObject(pi.hProcess, timeout_ms);
         if (w != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
